@@ -14,9 +14,10 @@ declare module '@deepseek-ai/dsh-llm/types' {
   }
 }
 
-import type {} from '@deepseek-ai/dsh-tool-executor-ptc/types'
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import type {} from '@deepseek-ai/dsh-working-directory'
-import { FiberState, type Context } from '@deepseek-ai/cordis'
+import { Context, FiberState } from '@deepseek-ai/cordis'
+import { AuxiliaryModel, type AuxiliarySlot } from '@deepseek-ai/dsh-auxiliary-model'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-instructions'
 import {
@@ -218,11 +219,15 @@ function isCheckpoint(source: MessageSource): boolean {
   return kind === 'compact-checkpoint'
 }
 
-/** Whether this message was durably attributed to the child's direct parent. */
-function isDirectParentInstruction(source: MessageSource, parentSession: string | undefined): boolean {
-  return parentSession !== undefined
+/**
+ * Whether this message was durably attributed to the child's delegating parent. Only a subagent child has
+ * one: a side conversation also records its source as `parentSession`, but that source never delegated a
+ * task to it, so its messages stay facts.
+ */
+function isDirectParentInstruction(source: MessageSource, header: Session['header']): boolean {
+  return header.origin === 'subagent' && header.parentSession !== undefined
     && source.kind === 'agent-message'
-    && (source as { readonly senderSessionId?: unknown }).senderSessionId === parentSession
+    && (source as { readonly senderSessionId?: unknown }).senderSessionId === header.parentSession
 }
 
 interface CreationPrompts {
@@ -264,7 +269,7 @@ function textRole(
   prompts: CreationPrompts,
   session: Session,
 ): ReviewSourceRole {
-  if (seq === prompts.own || isDirectParentInstruction(source, session.header.parentSession)) {
+  if (seq === prompts.own || isDirectParentInstruction(source, session.header)) {
     return 'direct-parent-instruction'
   }
   if (prompts.all.has(seq)) return 'fact'
@@ -666,9 +671,10 @@ async function readDecision(stream: AsyncIterable<StreamChunk>): Promise<AutoRev
   return parseDecision(final.text)
 }
 
-/** Review one frozen pending action with the fixed policy and current LLM route. */
+/** Review one frozen pending action with the fixed policy and selected review model. */
 async function classifyRisk(
   ctx: Context,
+  slot: AuxiliarySlot,
   agent: Agent,
   exec: ToolExecution,
   signal: AbortSignal,
@@ -676,20 +682,20 @@ async function classifyRisk(
 ): Promise<AutoReviewDecision> {
   const cwd = await ctx.workingDirectory.ensure(agent, signal)
   const snapshot = snapshotAutoReview(agent, exec, cwd, shown)
+  const { route, configure } = await slot.resolve({ provider: snapshot.provider, model: snapshot.model }, signal)
+  const prepared = await ctx.llm.prepareCall({ ...route, temperature: 0 }, signal, configure)
   shown.set(snapshot.pending.key, snapshot.pending.schema)
-  // This review prompt is sent only through ctx.llm.stream and never enters a Session log.
+  // The review prompt stays outside the Session log.
   // The Session id also supplies provider routing and request-extension identity.
   const options: GenerateOptions = deepFreeze({
-    provider: snapshot.provider,
-    model: snapshot.model,
+    ...prepared.config,
     system: REVIEW_POLICY,
     messages: reviewMessages(snapshot),
-    temperature: 0,
     sessionId: agent.session.id,
     purpose: 'auto-review',
     signal,
   })
-  return readDecision(ctx.llm.stream(options))
+  return readDecision(prepared.stream(options))
 }
 
 /** Materialize the fixed model-facing final Auto denial plus optional UI detail. */
@@ -732,6 +738,13 @@ function failed(exec: ToolExecution, error: unknown): PreToolDecision {
 export function apply(ctx: Context): void {
   // Retain the injected service while this context drains on disposal.
   const permissionPresets = ctx.permissionPresets
+  const slot = AuxiliaryModel.bindSlot(ctx, {
+    id: 'auto-review', defaultModel: 'primary', defaultEffort: 'inherit', notice: 'fullAccess',
+    label: {
+      en: 'Auto review', zh: '自动审查', ja: '自動レビュー', de: 'Automatische Prüfung',
+      es: 'Revisión automática', fr: 'Vérification automatique', pt: 'Revisão automática', ru: 'Автопроверка',
+    },
+  })
   let accepting = true
   const active = new Set<Promise<void>>()
   const shownBySession = new WeakMap<Session, ShownSchemas>()
@@ -759,7 +772,7 @@ export function apply(ctx: Context): void {
           shown = new Map()
           shownBySession.set(agent.session, shown)
         }
-        const review = await classifyRisk(ctx, agent, exec, signal, shown).then(
+        const review = await classifyRisk(ctx, slot, agent, exec, signal, shown).then(
           decision => ({ ok: true as const, decision }),
           (error: unknown) => ({ ok: false as const, error }),
         )
@@ -788,7 +801,7 @@ export function apply(ctx: Context): void {
       accepting = false
       try {
         // Root unload begins before child cleanup; only live plugin removal changes Session policy.
-        if (ctx.root.fiber.state === FiberState.ACTIVE) {
+        if (ctx[Context.root].fiber.state === FiberState.ACTIVE) {
           for (const session of ctx.sessions.list()) {
             if (permissionPresets.current(session) !== AUTO_PRESET) continue
             permissionPresets.set(session, 'danger-full-access')

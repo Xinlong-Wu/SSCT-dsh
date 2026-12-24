@@ -12,6 +12,12 @@
       "path": "../../core/agent"
     },
     {
+      "path": "../../team/agent-team"
+    },
+    {
+      "path": "../../util/text-search"
+    },
+    {
       "path": "../../api/remotes/tsconfig.client.json"
     },
     {
@@ -39,6 +45,9 @@
       "path": "../ui-renderer"
     },
     {
+      "path": "../ui-responsive"
+    },
+    {
       "path": "../ui-session"
     },
     {
@@ -54,10 +63,16 @@
       "path": "../../api/session-controller/tsconfig.client.json"
     },
     {
+      "path": "../../api/settings-controller"
+    },
+    {
       "path": "../../util/values"
     },
     {
       "path": "../product-analytics/tsconfig.client.json"
+    },
+    {
+      "path": "../../subagent/subagent"
     }
   ]
 }

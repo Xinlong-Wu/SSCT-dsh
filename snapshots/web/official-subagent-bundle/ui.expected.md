@@ -3,7 +3,11 @@
 - status: Completed
 - button "Completed in {{duration}}" [expanded]
 - button "Ran code and coordinated subagents" [expanded]
-- button "Code Delegate through the official Claude bundle"
+- button "Context injection runtime-context"
+- button "Context injection skill-catalog"
+- button "Context injection time-context"
+- button "Subagent Delegate through the official Claude bundle" [expanded]
+- button "Source code"
 - button "Tool call subagent_claude_code · Read the fixture response"
 - paragraph: Waiting for the child result.
 - button "Copy"

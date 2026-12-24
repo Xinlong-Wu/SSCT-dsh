@@ -816,6 +816,9 @@ class FaceAnalyzer {
       const sourcePath = sourcePathForExport(registration.root, target)
       const sourceFile = this.sourceFiles.get(realPath(sourcePath))
       if (sourceFile === undefined) {
+        // A shared package with separate Host and Client projects exposes only
+        // the exports whose source belongs to the selected face's project.
+        if (existsSync(sourcePath) && hasSplitFaceConfigs(registration.root)) continue
         throw new TypertAnalysisError(
           `typert(${this.face}): ${registration.name} export ${subpath} resolves to missing source ${sourcePath}`,
         )
@@ -2757,7 +2760,11 @@ class FaceAnalyzer {
   }
 
   private resolveSymbol(symbol: ts.Symbol): ts.Symbol {
-    return (symbol.flags & ts.SymbolFlags.Alias) === 0 ? symbol : this.checker.getAliasedSymbol(symbol)
+    // A module augmentation of an interface reached through `export *` merges into a clone of the original symbol;
+    // the module's export table keeps the original, so identity compares merged symbols.
+    return this.checker.getMergedSymbol(
+      (symbol.flags & ts.SymbolFlags.Alias) === 0 ? symbol : this.checker.getAliasedSymbol(symbol),
+    )
   }
 
   private symbolId(symbol: ts.Symbol): SymbolId {
@@ -3064,6 +3071,9 @@ function classShape(node: ts.ClassDeclaration): ts.ClassDeclaration {
     if (ts.isClassStaticBlockDeclaration(member) || nonPublic(member)
       || (name !== undefined && ts.isPrivateIdentifier(name))) return []
     if (ts.isMethodDeclaration(member)) {
+      if (member.body !== undefined && node.members.some(candidate => ts.isMethodDeclaration(candidate)
+        && candidate.body === undefined && memberName(candidate.name) === memberName(member.name)
+        && hasModifier(candidate, ts.SyntaxKind.StaticKeyword) === hasModifier(member, ts.SyntaxKind.StaticKeyword))) return []
       return [ts.factory.updateMethodDeclaration(
         member,
         member.modifiers,
@@ -3403,6 +3413,10 @@ function isWithin(path: string, root: string): boolean {
   const absolute = realPath(path)
   const parent = realPath(root)
   return absolute === parent || absolute.startsWith(parent + sep)
+}
+
+function hasSplitFaceConfigs(root: string): boolean {
+  return existsSync(join(root, 'tsconfig.host.json')) && existsSync(join(root, 'tsconfig.client.json'))
 }
 
 function slash(value: string): string {

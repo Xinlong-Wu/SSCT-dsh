@@ -2,7 +2,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {
   SubagentCapabilities,
   SubagentProvider,
@@ -11,11 +11,11 @@ import type {
   SubagentStartRequest,
   SubagentStopReason,
 } from '@deepseek-ai/dsh-subagent'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 const DEFAULT_CAPABILITIES: SubagentCapabilities = {
   agentOptions: true,
   agentPreset: false,
-  outputSchema: true,
   depthLimit: true,
 }
 
@@ -31,12 +31,10 @@ export interface Config {
   diagnostic?: string
   /** Start-time features advertised by the provider. */
   capabilities?: Partial<SubagentCapabilities>
-  /** Whether tool descriptions say the child inherits completed turns. */
+  /** Whether tool descriptions say the child inherits this conversation. */
   inheritsParentContext?: boolean
   /** Provider-owned child route defaults. */
   agentRouteDefaults?: Readonly<{ provider: string; model: string }>
-  /** Structured value returned when the request asks for one. */
-  structured?: unknown
   /** Observes each start; the child's result additionally waits for the returned promise. */
   onStart?: (request: SubagentStartRequest) => Promise<void> | void
 }
@@ -59,7 +57,6 @@ class ScriptedSubagentProvider implements SubagentProvider {
     if (request.signal.aborted) throw new Error('scripted subagent start aborted before publication')
     const reply = this.config.reply ?? 'scripted subagent reply'
     const output: ContentBlock[] = [{ type: 'text', text: reply }]
-    const wantsStructured = request.outputSchema !== undefined && this.capabilities.outputSchema
     const stopReason = this.config.stopReason ?? 'completed'
     const state = { cancelled: false }
     const cancelled = Promise.withResolvers<undefined>()
@@ -75,7 +72,6 @@ class ScriptedSubagentProvider implements SubagentProvider {
       const terminal = state.cancelled ? 'aborted' : stopReason
       return {
         output,
-        ...wantsStructured ? { structured: this.config.structured ?? { reply } } : {},
         ...this.config.diagnostic !== undefined && terminal !== 'completed'
           ? { diagnostic: this.config.diagnostic }
           : {},
@@ -88,7 +84,7 @@ class ScriptedSubagentProvider implements SubagentProvider {
     })
 
     return {
-      id: SessionId(`scripted-subagent:${this.name}:${request.parent.id}:${++this.started}`),
+      id: brandString<SessionId>(`scripted-subagent:${this.name}:${request.parent.id}:${++this.started}`),
       result,
       dispose(): Promise<void> {
         state.cancelled = true

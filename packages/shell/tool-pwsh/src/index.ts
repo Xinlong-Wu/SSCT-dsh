@@ -1,22 +1,8 @@
 /**
- * Model-facing PowerShell Consumer of the `ctx.shell` capability seam. Intended for
- * Windows compositions where a PowerShell executor (e.g.
- * `@deepseek-ai/dsh-pwsh-local`) backs `ctx.shell`; the tool contract is
- * PowerShell-dialect: native `C:\...` paths and `$env:NAME` variables.
- *
- * Behavior mirrors `dsh-tool-bash` call-for-call: foreground and
- * `run_in_background` execution (with a job registry composed, every call
- * registers its process with `ctx.jobs` as it starts, and a foreground call
- * waits on its job until the timeout passes), the managed `DSH_*` environment through the
- * shared `shell-env` registry, the per-call sandbox policy resolution (the
- * calling session's mode and cwd travel to the confining executor), the
- * sandbox-denial rendering with the same-turn escalation surface
- * (`sandbox_permissions` + `justification` resolved through
- * `ctx.approval`), and the bash marker/truncation rendering story. UI
- * presentation mirrors the bash tool's too: a completed foreground call is
- * a terminal card with the parsed exit-status pill, using the shared
- * exit-status parse from `@deepseek-ai/dsh-shell`.
- *
+ * Runs PowerShell through ctx.shell with the calling Session's sandbox policy and working directory. When
+ * a job registry is present, even foreground calls register at launch so callers can resume waiting after
+ * a timeout.
+ * @see [Running a command](../README.md#running-a-command)
  * @module @deepseek-ai/dsh-tool-pwsh
  */
 
@@ -25,18 +11,20 @@ import type {} from '@deepseek-ai/dsh-working-directory'
 import { FiberState } from '@deepseek-ai/cordis'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { defineTool, TOOL_ABORTED } from '@deepseek-ai/dsh-tools'
+import { defineTool, TOOL_ABORTED, ToolArgsError, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools'
 import type { GenericCallView, TerminalCallView, ToolDefinition, ToolExecution, ToolResult, ToolResultView } from '@deepseek-ai/dsh-tools'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { JobId, JobRegistry, JobView } from '@deepseek-ai/dsh-jobs'
 import type {} from '@deepseek-ai/dsh-shell-env'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type { SandboxExecutionPolicy, SandboxMode } from '@deepseek-ai/dsh-sandbox'
-import { ESCALATION_TARGETS, approveEscalation, sandboxPermissionsDescription, validateEscalationArgs } from '@deepseek-ai/dsh-sandbox'
+import { ESCALATION_SCHEMA_FIELDS, ESCALATION_TARGETS, approveEscalation, validateEscalationArgs } from '@deepseek-ai/dsh-sandbox'
+import { subprocessSpawnFailure } from '@deepseek-ai/dsh-subprocess'
 import type { SandboxPolicyService } from '@deepseek-ai/dsh-sandbox-policy'
 import type { ShellExecRequest, ShellExecSpec, ShellExecution, ShellRunResult } from '@deepseek-ai/dsh-shell'
 import { parseExitStatus } from '@deepseek-ai/dsh-shell'
 import { processJob, processOutcome, processSources, ringDelta } from './background.ts'
+import type { ProcessJobHooks } from './background.ts'
 import { renderPwshJobRead, renderPwshPromoted, renderPwshResult } from './render.ts'
 import type { RenderablePwshResult } from './render.ts'
 
@@ -79,7 +67,8 @@ export const Config: z<Config> = z.object({
 /** Parsed tool args; execute validates value constraints absent from ParameterSchemaSpec. */
 interface PwshToolArgs {
   command: string
-  description: string
+  /** The model schema requires this label, but execution accepts its omission. */
+  description?: string
   timeoutMs?: number
   workdir?: string
   run_in_background?: boolean
@@ -104,16 +93,45 @@ interface PwshForegroundResult {
 }
 
 /* jscpd:ignore-start -- minimal mirror of dsh-tool-bash's validation and execute plumbing (Agent Note). */
-function validatePwshArgs(args: PwshToolArgs): void {
-  if (args.command.trim().length === 0) {
-    throw new Error('invalid command: expected a non-empty string')
+/** Which optional argument groups the registered schema advertises in this composition. */
+interface AdvertisedArgs {
+  /** `sandbox_permissions` and `justification`; advertised only with a sandboxing executor. */
+  escalation: boolean
+  /** `run_in_background`; advertised unless `enableRunInBackground: false`. */
+  background: boolean
+}
+
+/**
+ * Reject arguments the schema does not advertise. Schema validation checks
+ * advertised keys only, so these still reach `execute`; the model fixes the call
+ * by dropping them, which makes them argument errors. Runs before escalation
+ * pairing checks, approval, and working-directory setup.
+ * @param args - the call's arguments.
+ * @param advertised - the argument groups this composition advertises.
+ */
+function rejectUnadvertisedArgs(
+  args: { sandbox_permissions?: string; justification?: string; run_in_background?: boolean },
+  advertised: AdvertisedArgs,
+): void {
+  if (!advertised.escalation && (args.sandbox_permissions !== undefined || (args.justification ?? '').trim() !== '')) {
+    throw new ToolArgsError(['sandbox_permissions and justification are not available in this composition (no sandboxing executor to escalate)'])
   }
-  if (args.description.trim().length === 0) {
-    throw new Error('invalid description: expected a non-empty string')
+  if (!advertised.background && args.run_in_background === true) {
+    throw new ToolArgsError(['run_in_background is disabled for this deployment (enableRunInBackground: false)'])
+  }
+}
+
+function validatePwshArgs(args: PwshToolArgs, advertised: AdvertisedArgs): void {
+  if (args.command.trim().length === 0) {
+    throw new ToolArgsError(['invalid command: expected a non-empty string'])
+  }
+  if (args.description?.trim().length === 0) {
+    throw new ToolArgsError(['invalid description: expected a non-empty string'])
   }
   if (args.timeoutMs !== undefined && (!Number.isFinite(args.timeoutMs) || args.timeoutMs <= 0)) {
-    throw new Error(`invalid timeoutMs: expected a positive number, got ${JSON.stringify(args.timeoutMs)}`)
+    throw new ToolArgsError([`invalid timeoutMs: expected a positive number, got ${JSON.stringify(args.timeoutMs)}`])
   }
+  rejectUnadvertisedArgs(args, advertised)
   validateEscalationArgs(args.sandbox_permissions, args.justification)
 }
 /* jscpd:ignore-end */
@@ -193,11 +211,24 @@ function toolAborted(): HarnessError {
   return error
 }
 
+/**
+ * Report a launch or preparation rejection as this tool's failure. This
+ * call's cancellation reason stays as thrown so the registry records it as
+ * aborted; a platform spawn error is classified as a subprocess spawn failure
+ * with the original as `cause`; any other value, including a coded error,
+ * keeps its own identity.
+ */
+function launchFailure(error: unknown, signal: AbortSignal): unknown {
+  return signal.aborted && error === signal.reason ? error : subprocessSpawnFailure(error, 'pwsh')
+}
+
 /** A registered command: its id, the process once the starter spawned it, and the reason an outside kill gave. */
 interface StartedJob {
   readonly id: JobId
   readonly process: () => ShellExecution | undefined
   readonly stopped: () => string | undefined
+  /** The original error of a registration whose preparation failed before the process published. */
+  readonly failure: () => { error: unknown } | undefined
 }
 
 /** Canonical background-handle properties shared by the pwsh output union. */
@@ -221,22 +252,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     throw new Error('tool-pwsh: the mounted bash executor confines but ctx.sandboxPolicy is missing')
   }
   /* jscpd:ignore-end */
-  /** Resolve the complete standing policy for this call when a confining executor is mounted. */
-  const resolveSandboxPolicy = (exec: ToolExecution): SandboxExecutionPolicy | undefined =>
-    sandboxPolicy?.resolve(exec.agent === undefined ? {} : { session: exec.agent.session })
-
   /* jscpd:ignore-start -- deliberate mirror of dsh-tool-bash's escalation resolver (pwsh-tool-and-executor Agent Note). */
   /**
-   * Resolve a sandbox-escalation request through `ctx.approval` BEFORE
-   * anything executes, delegating the shared fail-closed sequence (strict
-   * widening, channel resolution, outcome mapping) to
-   * {@link approveEscalation}. This tool contributes only the composition
-   * guard (the fields are unadvertised without a sandboxing executor, yet
-   * schema validation checks advertised keys only, so an unadvertised
-   * `sandbox_permissions` still reaches execute) and the approval
-   * ingredients. The shared policy resolver is required whenever the
-   * executor advertises confinement, so a split composition fails at
-   * tool-plugin load.
+   * Require the policy resolver at load when confinement is available. Resolve any escalation through
+   * {@link approveEscalation} before executing the command.
    */
   const approvePwshEscalation = (
     mode: string,
@@ -244,9 +263,6 @@ export function apply(ctx: Context, config: Config = {}): void {
     exec: ToolExecution,
     standingPolicy: SandboxExecutionPolicy | undefined,
   ): Promise<SandboxMode> => {
-    if (escalationModes.length === 0) {
-      throw new Error('sandbox_permissions is not available in this composition (no sandboxing executor to escalate)')
-    }
     const effectiveMode = (standingPolicy as SandboxExecutionPolicy).mode
     return approveEscalation(
       { requestedMode: mode, justification, effectiveMode, subject: 'command' },
@@ -266,6 +282,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     order: ctx.systemPrompt.getSectionOrder('TOOL_PWSH'),
     text: 'Non-zero exits are reported as `[exit code: N]` markers; investigate failures before moving on. '
       + 'On Windows a killed process settles as `[exit code: 1]` without a signal marker; treat a bare exit 1 after an interruption as a termination, not a command failure.',
+    retirement: 'The pwsh tool is no longer available. Its guidance no longer applies.',
   })
 
   /**
@@ -278,35 +295,41 @@ export function apply(ctx: Context, config: Config = {}): void {
     const promote = background && promoteOnTimeout
     /* jscpd:ignore-start -- the job start and wait mirror dsh-tool-bash's by design (pwsh-tool-and-executor Agent Note). */
     /** Register the command as a job; the process spawns inside the starter, after admission. */
-    const startJob = (registry: JobRegistry, args: PwshToolArgs, exec: ToolExecution, spec: ShellExecSpec): StartedJob => {
+    const startJob = (
+      registry: JobRegistry, args: PwshToolArgs, exec: ToolExecution, spec: ShellExecSpec, attached = false,
+    ): StartedJob => {
       let proc: ShellExecution | undefined
       let stopped: string | undefined
+      let hooks: ProcessJobHooks | undefined
       const id = registry.start({
         kind: 'pwsh',
         label: args.command,
+        ...args.description !== undefined ? { description: args.description } : {},
+        ...attached ? { attached: true } : {},
         toolCall: { callId: exec.callId, rootCallId: exec.rootCallId },
         ...exec.agent ? { owner: exec.agent.id } : {},
         output: processSources(() => proc),
         run: () => {
-          const hooks = processJob(
+          const job = processJob(
             async (signal) => {
               proc = await ctx.shell.execute({ ...spec, signal })
               return proc
             },
             started => processOutcome(started, escalationModes),
           )
+          hooks = job
           return {
-            done: hooks.done,
+            done: job.done,
             // A kill from outside this call (the human's, a parallel job_kill)
             // reaches the process here; its reason is what the model reads.
             cancel: (reason) => {
               stopped = reason
-              hooks.cancel(reason)
+              job.cancel(reason)
             },
           }
         },
       })
-      return { id, process: () => proc, stopped: () => stopped }
+      return { id, process: () => proc, stopped: () => stopped, failure: () => hooks?.failure() }
     }
     /** Wait on a registered foreground command until it settles or the timeout passes. */
     const waitOnJob = async (registry: JobRegistry, attached: StartedJob, exec: ToolExecution, spec: ShellExecSpec) => {
@@ -316,12 +339,15 @@ export function apply(ctx: Context, config: Config = {}): void {
        * Stop the job on this call's own account and stay on it until it
        * settles, so the settlement is `awaited` and no completion notice
        * follows a result this call already carries; the record then leaves
-       * with the call, as the model never saw the id.
+       * with the call, as the model never saw the id. If it is still alive
+       * when the wait expires, detach it into the background roster so it
+       * stays visible alongside any later completion notice.
        */
       const stop = async (reason: string): Promise<JobView> => {
         registry.kill(attached.id, owner, reason)
         const settled = await registry.wait(attached.id, timeoutMs, owner)
         if (settled.status !== 'running' && settled.status !== 'stopping') registry.remove(attached.id, owner)
+        else registry.detach(attached.id, owner)
         return settled
       }
       let view: JobView
@@ -353,9 +379,10 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
       if (view.status === 'running' || view.status === 'stopping') {
-        // The wait timed out: the job keeps running. One consuming read seeds
-        // the result with the output so far, so `job_output` continues exactly
-        // where this result stops.
+        // The wait timed out: promote the job into the background roster. One
+        // consuming read seeds the result with the output so far, so
+        // `job_output` continues exactly where this result stops.
+        registry.detach(attached.id, owner)
         const read = registry.read(attached.id, owner)
         return {
           kind: 'promoted' as const,
@@ -372,23 +399,25 @@ export function apply(ctx: Context, config: Config = {}): void {
       // the split streams and classification the foreground result needs.
       registry.remove(attached.id, owner)
       const process = attached.process()
-      // No process was published: the starter failed before the spawn, and the
-      // job's terminal detail is the failure the foreground projection would
-      // have rejected with.
-      if (process === undefined) throw new Error(view.detail)
-      const result = await process.result()
+      // No process was published: the starter failed before the spawn. The
+      // original error keeps its class and code, exactly as the foreground
+      // projection would have rejected; a kill before the spawn has only its detail.
+      if (process === undefined) {
+        const failure = attached.failure()
+        throw failure === undefined ? new Error(view.detail) : launchFailure(failure.error, exec.signal)
+      }
+      const result = await process.result().catch((error: unknown) => { throw launchFailure(error, exec.signal) })
       const stopped = attached.stopped()
       return { ...canonicalPwshResult(result, spec.workdir), ...stopped !== undefined ? { stopped } : {} }
     }
     /* jscpd:ignore-end */
-    return defineTool({
+    const tool = defineTool({
       name: 'pwsh',
       description: pwshDescription(escalationModes.length > 0),
       /* jscpd:ignore-start -- deliberate mirror of dsh-tool-bash's parameter surface (pwsh-tool-and-executor Agent Note). */
       parameters: {
         description: {
           type: 'string',
-          required: true,
           description: 'Clear, concise description of what this command does in active voice, '
             + '5-10 words (shown in the UI). Examples: "ls" → "List files in current directory"; '
             + '"git status" → "Show working tree status"; "Get-Process" → "List running processes".',
@@ -404,18 +433,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         ...background ? {
           run_in_background: { type: 'boolean' as const, description: 'Run in the background and return a job id immediately (collect with job_output, stop with job_kill). No timeout applies.' },
         } : {},
-        ...escalationModes.length > 0 ? {
-          sandbox_permissions: {
-            type: 'string' as const,
-            enum: [...escalationModes],
-            description: sandboxPermissionsDescription('command'),
-          },
-          justification: {
-            type: 'string' as const,
-            description: 'Required with sandbox_permissions: one sentence for the user explaining why this exact command needs the wider access. '
-              + 'Use the language of the user’s current request.',
-          },
-        } : {},
+        ...escalationModes.length > 0 ? ESCALATION_SCHEMA_FIELDS.command : {},
       },
       /* jscpd:ignore-end */
       output: {
@@ -500,9 +518,12 @@ export function apply(ctx: Context, config: Config = {}): void {
       },
       /* jscpd:ignore-start -- the execute path mirrors dsh-tool-bash's by design (see the pwsh-tool-and-executor Agent Note). */
       async execute(args: PwshToolArgs, exec) {
-        validatePwshArgs(args)
+        validatePwshArgs(args, { escalation: escalationModes.length > 0, background: backgroundEnabled })
         // Description is display metadata; workdir defaults to the caller's session.
-        const standingPolicy = resolveSandboxPolicy(exec)
+        const standingPolicy = sandboxPolicy?.resolve({
+          ...exec.agent === undefined ? {} : { session: exec.agent.session },
+          ...exec.parent === undefined ? {} : { parent: exec.parent.token },
+        })
         const approvedMode = args.sandbox_permissions !== undefined && args.justification !== undefined
           ? await approvePwshEscalation(args.sandbox_permissions, args.justification, exec, standingPolicy)
           : undefined
@@ -519,36 +540,36 @@ export function apply(ctx: Context, config: Config = {}): void {
           ...policy !== undefined ? { sandboxPolicy: policy } : {},
         }
         if (args.run_in_background === true) {
-          // Undeclared keys are allowed, so schema omission also needs enforcement.
-          if (!backgroundEnabled) {
-            throw new Error('run_in_background is disabled for this deployment (enableRunInBackground: false)')
-          }
           if (jobs === undefined) {
-            throw new Error('background jobs unavailable: load @deepseek-ai/dsh-jobs and @deepseek-ai/dsh-tool-jobs')
+            throw new ToolContextUnavailableError('background jobs unavailable: load @deepseek-ai/dsh-jobs and @deepseek-ai/dsh-tool-jobs')
           }
           // The caller owns cancellation until ctx.jobs commits detached ownership.
           if (exec.signal.aborted) throw toolAborted()
           const spec = ctx.shell.resolve({ ...request, onExpiry: 'none' })
           return { kind: 'background' as const, jobId: startJob(jobs, args, exec, spec).id, cwd: spec.workdir }
         }
-        // A foreground call is a job the tool waits on, so the command is
-        // visible and killable from the moment it starts and outlives the wait
-        // when the timeout passes. Admission refused at the start (the owner's
-        // job limit, no controller) runs the command under the deadline kill
-        // instead, exactly as a composition without a registry does.
+        // A foreground call registers an attached job the tool waits on, staying
+        // out of the background roster until the timeout promotes (detaches) it.
+        // Admission refused at the start (the owner's job limit, no controller)
+        // runs the command under the deadline kill instead, exactly as a
+        // composition without a registry does.
         if (jobs !== undefined && promote) {
           const spec = ctx.shell.resolve({ ...request, onExpiry: 'none' })
           let attached: StartedJob | undefined
           try {
-            attached = startJob(jobs, args, exec, spec)
+            attached = startJob(jobs, args, exec, spec, true)
           } catch (error) {
             ctx.logger.warn(`pwsh: job registration refused, running in the foreground with the timeout kill instead: ${String(error)}`)
           }
           if (attached !== undefined) return waitOnJob(jobs, attached, exec, spec)
         }
         const spec = ctx.shell.resolve({ ...request, signal: exec.signal })
-        const foreground = await ctx.shell.execute(spec)
-        const result = await foreground.result()
+        let result: ShellRunResult
+        try {
+          result = await (await ctx.shell.execute(spec)).result()
+        } catch (error) {
+          throw launchFailure(error, exec.signal)
+        }
         if (result.aborted) throw toolAborted()
         return canonicalPwshResult(result, spec.workdir)
       },
@@ -563,13 +584,13 @@ export function apply(ctx: Context, config: Config = {}): void {
             title: args.command,
             kind: 'execute',
             rawInput: args.command,
-            content: [{ type: 'text', text: args.description }],
+            ...args.description !== undefined ? { content: [{ type: 'text' as const, text: args.description }] } : {},
           }
         }
         return {
           card: 'terminal',
           title: args.command,
-          description: args.description,
+          ...args.description !== undefined ? { description: args.description } : {},
           ...args.workdir !== undefined ? { cwd: args.workdir } : {},
         }
       },
@@ -591,6 +612,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       },
       /* jscpd:ignore-end */
     })
+    // Keep the model's required fields separate from the schema defineTool uses for execution and replay.
+    return { ...tool, parameters: { ...tool.parameters, required: ['description', 'command'] } }
   }
 
   // The background surface follows the registry. The foreground-only variant

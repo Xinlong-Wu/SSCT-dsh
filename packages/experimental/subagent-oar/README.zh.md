@@ -104,7 +104,7 @@ kind: "package-reference"
 
 依赖补丁对原生安装探测应用环境覆盖，并允许 Claude 显式使用 `--permission-mode`，并在存在该参数时关闭 OAR 强制的权限绕过。示例传入 `--permission-mode dontAsk --permission-prompts none`。Codex 接收 `-c sandbox_mode="workspace-write"`。OAR 将 Codex 审批策略设为 `never`。两条路径均不将原生审批请求转发到 DSH 交互界面。Codex 启动失败时会停止 app-server 并等待其退出，包括响应中缺少线程 id 的情况。
 
-只有根智能体文本参与答复。当 OAR 提供消息 id 时，选择最后一条非空消息；否则拼接根文本。原生推理、工具事件和转录历史不会进入父 Session。原生历史遵循所选运行时自身的持久化行为。提供方错误保留原生原因供本地调试；默认日志仅输出安全的阶段和类别摘要，因为原生原因可能包含凭据。
+只有根智能体文本参与答复。当 OAR 提供消息 id 时，选择最后一条非空消息；否则拼接根文本。原生推理、工具事件和转录历史不会进入父 Session。原生历史遵循所选运行时自身的持久化行为。提供方错误保留原生原因供本地调试；默认日志仅输出安全的阶段和类别摘要，因为原生原因可能包含凭据。提供方失败抛出 `OarFailure`，其 `code` 为封闭集合：任务为空或含非文本内容时为 `OAR_INVALID_TASK`，运行时缺失、不受支持或探测失败时为 `OAR_RUNTIME_UNAVAILABLE`，会话启动失败为 `OAR_START_FAILED`，会话释放失败为 `OAR_DISPOSE_FAILED`；`OAR_TURN_FAILED` 和 `OAR_ABORT_FAILED` 用于分类报告给观察者的轮次失败与中断失败。运行开始前取消时以 name 为 `AbortError` 的 `DOMException` 拒绝，工具注册表将其记为 `ABORTED`。
 
 </details>
 
@@ -161,7 +161,7 @@ kind: "package-reference"
 - **无人值守权限：** 原生权限模式生效，但没有 DSH 审批界面。Claude 需要支持 `--permission-prompts none` 的 CLI 版本；此提供方不提供工具限制功能。OAR 会记录意外的 Codex 审批或用户输入请求，但不会回答。如果运行时等待输入，请取消任务或配置 `timeoutMs`。
 - **启动取消：** OAR 不提供会话打开期间的即时取消。取消操作会等待打开完成并释放迟到的会话；显式配置的 `timeoutMs` 仅在成功打开后开始计时。
 - **进程与历史所有权：** OAR 处理原生进程，原生运行时可能保留转录记录。DSH 不对这些进程应用其子进程沙箱或受管理的后代进程清理。
-- **单次文本：** 不提供继续、恢复、结构化输出、进度流或副作用回滚。取消前的原生更改会保留。
+- **单次文本：** 不提供继续、恢复、进度流或副作用回滚。取消前的原生更改会保留。
 
 <a id="dev-note"></a>
 ### 开发备注

@@ -1,6 +1,6 @@
 /** Copy for the API Session-log upload preference. */
 export const en = {
-  title: 'Upload Session Log when using the official model API',
+  title: 'Upload session log when using the official model API',
   description: 'Help improve DeepSeek models and products.',
   saved: 'Preference saved',
   failed: 'Could not save preference',
@@ -48,10 +48,10 @@ export const de = {
 
 /** Russian dictionary, checked against the English keys. */
 export const ru = {
-  title: 'Загрузить журнал сеансов при использовании официальной модели API',
+  title: 'Загружать журнал сессии при использовании официального API моделей',
   description: 'Помогите улучшить модели и продукты DeepSeek.',
-  saved: 'Предпочтение сохранено.',
-  failed: 'Не удалось сохранить предпочтения.',
+  saved: 'Настройка сохранена',
+  failed: 'Не удалось сохранить настройку',
 } satisfies Record<keyof typeof en, string>
 
 /** Portuguese dictionary, checked against the English keys. */

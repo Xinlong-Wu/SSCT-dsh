@@ -1,9 +1,12 @@
 /** Schedule creation, prompt prefill, and editing through the shipped Web composition. */
-import { chromium } from 'playwright'
+import { fileURLToPath } from 'node:url'
+import { chromium, type Locator } from 'playwright'
 import { expect, it } from 'vitest'
 import type { ScheduleTiming } from '@deepseek-ai/dsh-schedule/client'
-import { launchWebScaffold, watchConsole } from './scaffold.ts'
-import { writeComposerDraft } from './support.ts'
+import {
+  captureStableAria, compareOrRefreshGolden, launchWebScaffold, watchConsole, webSnapshotMode, workspaceMainDirectory,
+} from './scaffold.ts'
+import { revealNavigationDrawer, writeComposerDraft } from './support.ts'
 
 it.each([
   { locale: 'en', panel: 'Automation tasks', create: 'New', menu: 'Choose a creation method', chat: 'Create in a session',
@@ -43,6 +46,96 @@ it.each([
       expect(await scaffold.ctx.schedule.catalog()).toEqual([])
     }
     expect(tripwire.pageErrors).toEqual([])
+  } finally {
+    try { await browser?.close() } finally { await scaffold.close() }
+  }
+})
+
+it.each([
+  { locale: 'en', panel: 'Automation tasks', heading: 'Recommended', title: 'Daily brief',
+    prompt: 'Create an automation task named "Daily brief": every weekday at 9:00, review the last 24 hours of changes in the current workspace and list what needs my follow-up and what to do first today; when the workspace is a code repository, also cover new commits, pull requests awaiting my review, and failing CI.' },
+  { locale: 'zh', panel: '自动化任务', heading: '推荐', title: '每日简报',
+    prompt: '创建一个名为「每日简报」的自动化任务：每个工作日 9:00 查看当前工作区过去 24 小时的变化，列出需要我跟进的事和今天先做的事；工作区是代码仓库时，也看新提交、待我评审的 PR 和失败的 CI。' },
+])('prefills a recommended task request from the empty task page in $locale', async (copy) => {
+  const scaffold = await launchWebScaffold({ firstUse: true })
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
+  try {
+    browser = await chromium.launch()
+    const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, locale: copy.locale })
+    await page.addInitScript((locale) => { localStorage.setItem('dsh.locale', locale) }, copy.locale)
+    const tripwire = watchConsole(page)
+    await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+    const input = page.locator('[data-composer-input][contenteditable="true"]').first()
+    for (const draft of ['', 'Existing unsent draft']) {
+      await writeComposerDraft(page, input, draft)
+      await page.getByRole('button', { name: copy.panel, exact: true }).click()
+      const manager = page.getByTestId('task-manager-page')
+      const recommendations = manager.getByRole('region', { name: copy.heading, exact: true })
+      const recommendation = recommendations.getByRole('button', { name: copy.title, exact: true })
+      await recommendation.waitFor()
+      expect(await recommendations.getByRole('button').count()).toBe(8)
+      if (draft === '') {
+        expect(await recommendationColumns(recommendations)).toBe(2)
+        await compareOrRefreshGolden(
+          fileURLToPath(new URL(`./expected/schedule-recommendations-${copy.locale}.expected.md`, import.meta.url)),
+          await captureStableAria(page, '[data-testid="schedule-recommendations"]', scaffold.workspaceCwd),
+          webSnapshotMode(),
+        )
+      }
+      await recommendation.click()
+      await manager.waitFor({ state: 'detached' })
+      await input.getByText(copy.prompt, { exact: true }).waitFor()
+      expect(await input.evaluate(element => [...element.children].map(paragraph => paragraph.textContent).join('\n')))
+        .toBe(draft === '' ? copy.prompt : `${draft}\n${copy.prompt}`)
+      const events = scaffold.ctx.agents.list().flatMap(agent => agent.session.snapshotEvents())
+      expect(events.filter(event => event.type === 'user/message' || event.type === 'turn/start')).toEqual([])
+      expect(await scaffold.ctx.schedule.catalog()).toEqual([])
+    }
+    expect(tripwire.pageErrors).toEqual([])
+  } finally {
+    try { await browser?.close() } finally { await scaffold.close() }
+  }
+})
+
+/** Number of grid tracks the recommendation list lays its tiles in. */
+async function recommendationColumns(recommendations: Locator): Promise<number> {
+  return recommendations.getByRole('list').evaluate(list => getComputedStyle(list).gridTemplateColumns.split(' ').length)
+}
+
+it.each([
+  { locale: 'en', panel: 'Automation tasks', title: 'Daily brief' },
+  { locale: 'de', panel: 'Automatisierungsaufgaben', title: 'Tagesüberblick' },
+] as const)('shows every recommendation title and description in full on phone and desktop widths in $locale', async (copy) => {
+  const scaffold = await launchWebScaffold({ firstUse: true })
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
+  try {
+    browser = await chromium.launch()
+    // 680px puts the list just above the 600px column breakpoint, where each column is narrowest.
+    for (const { width, columns } of [{ width: 390, columns: 1 }, { width: 680, columns: 2 }, { width: 1440, columns: 2 }]) {
+      const phone = width < 600
+      const page = await browser.newPage({ viewport: { width, height: 900 }, isMobile: phone, hasTouch: phone, locale: copy.locale })
+      await page.addInitScript((locale) => { localStorage.setItem('dsh.locale', locale) }, copy.locale)
+      const tripwire = watchConsole(page)
+      await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+      await revealNavigationDrawer(page, copy.locale)
+      await page.getByRole('button', { name: copy.panel, exact: true }).click()
+      const recommendations = page.getByTestId('schedule-recommendations')
+      await recommendations.getByRole('button', { name: copy.title, exact: true }).waitFor()
+      await page.evaluate(() => document.fonts.ready)
+      expect(await recommendationColumns(recommendations)).toBe(columns)
+      // The title carries the button's name and the first description reference is the description; neither clips.
+      expect(await recommendations.getByRole('button').evaluateAll(buttons => buttons.flatMap((button) => {
+        const name = button.getAttribute('aria-label')!
+        const title = [...button.querySelectorAll('span')].find(span => span.textContent === name)!
+        const description = document.getElementById(button.getAttribute('aria-describedby')!.split(' ')[0]!)!
+        return [
+          ...title.scrollWidth > title.clientWidth ? [`title: ${name}`] : [],
+          ...description.scrollHeight > description.clientHeight ? [`description: ${name}`] : [],
+        ]
+      }))).toEqual([])
+      expect(tripwire.pageErrors).toEqual([])
+      await page.close()
+    }
   } finally {
     try { await browser?.close() } finally { await scaffold.close() }
   }
@@ -165,8 +258,8 @@ it('creates from a paused empty state, selects the task, and saves an inline edi
         topRight: style.borderTopRightRadius, bottomRight: style.borderBottomRightRadius }
     }))
     expect(createStyles).toEqual([
-      { height: '32px', topLeft: '16px', bottomLeft: '16px', topRight: '0px', bottomRight: '0px' },
-      { height: '32px', topLeft: '0px', bottomLeft: '0px', topRight: '16px', bottomRight: '16px' },
+      { height: '32px', topLeft: '12px', bottomLeft: '12px', topRight: '0px', bottomRight: '0px' },
+      { height: '32px', topLeft: '0px', bottomLeft: '0px', topRight: '12px', bottomRight: '12px' },
     ])
     await manager.getByRole('button', { name: '已暂停', exact: true }).click()
     await manager.getByRole('heading', { name: '没有已暂停的自动化任务', exact: true }).waitFor()
@@ -174,11 +267,21 @@ it('creates from a paused empty state, selects the task, and saves an inline edi
     await page.getByRole('menuitem', { name: '手动创建', exact: true }).waitFor()
     await page.keyboard.press('Escape')
     await manager.getByRole('button', { name: '新建自动化任务', exact: true }).click()
-    const dialog = manager.getByRole('complementary', { name: '手动创建', exact: true })
-    await dialog.getByRole('textbox', { name: '自动化任务名称', exact: true }).fill('AI 新闻简报')
+    const dialog = manager.getByRole('complementary', { name: '新建自动化任务', exact: true })
+    // Creation's bar is a title row: the panel title centres on the page title, no rule runs under
+    // the bar, and the form's first field starts level with the status filters below the heading.
+    const panelTitle = dialog.getByRole('heading', { name: '新建自动化任务', level: 2, exact: true })
+    const [pageTitleBox, panelTitleBox, filtersBox, nameBox] = await Promise.all([
+      manager.getByRole('heading', { level: 1 }).boundingBox(), panelTitle.boundingBox(),
+      manager.getByRole('group', { name: '任务状态', exact: true }).boundingBox(), dialog.getByText('名称', { exact: true }).boundingBox(),
+    ])
+    expect(panelTitleBox!.y + panelTitleBox!.height / 2).toBeCloseTo(pageTitleBox!.y + pageTitleBox!.height / 2, 0)
+    expect(nameBox!.y).toBeCloseTo(filtersBox!.y, 0)
+    expect(await panelTitle.evaluate(title => getComputedStyle(title.parentElement!).borderBottomWidth)).toBe('0px')
+    await dialog.getByRole('textbox', { name: '名称', exact: true }).fill('AI 新闻简报')
     expect(await dialog.getByRole('status').count()).toBe(0)
-    expect(await dialog.getByRole('textbox', { name: '自动化任务名称', exact: true }).getAttribute('aria-required')).toBe('true')
-    await dialog.getByRole('textbox', { name: '自动化任务内容', exact: true }).fill('整理过去 24 小时的 AI 新闻，附原文链接。')
+    expect(await dialog.getByRole('textbox', { name: '名称', exact: true }).getAttribute('aria-required')).toBe('true')
+    await dialog.getByRole('textbox', { name: '内容', exact: true }).fill('整理过去 24 小时的 AI 新闻，附原文链接。')
     await dialog.getByRole('button', { name: /^重复 / }).click()
     await page.getByRole('menuitem', { name: '周一至周五', exact: true }).click()
     await dialog.getByRole('button', { name: '时间', exact: true }).click()
@@ -186,14 +289,15 @@ it('creates from a paused empty state, selects the task, and saves an inline edi
     await page.getByRole('listbox', { name: '分', exact: true }).getByRole('option', { name: '00', exact: true }).click()
     await page.getByRole('listbox', { name: '秒', exact: true }).getByRole('option', { name: '00', exact: true }).click()
     await page.keyboard.press('Escape')
-    await dialog.getByRole('button', { name: /^执行位置 / }).click()
-    await page.getByRole('menuitem', { name: '新建会话并复用 首次运行时创建，之后沿用这个会话', exact: true }).waitFor()
+    await dialog.getByRole('button', { name: /^会话 / }).click()
+    await page.getByRole('menuitem', { name: '新建并复用 首次运行时创建，之后沿用这个会话', exact: true }).waitFor()
     expect(await page.getByRole('menuitem').count()).toBe(2)
-    const workspace = dialog.getByRole('button', { name: /^关联工作区 / })
+    const workspace = dialog.getByRole('button', { name: /^工作区 / })
     await expect.poll(() => workspace.textContent()).toContain('默认工作区')
     await page.keyboard.press('Escape')
     // The workspace menu states each directory, so the default workspace names its folder.
-    const defaultPath = scaffold.ctx.workspaceRegistry.list()[0]?.path
+    const [firstWorkspace] = scaffold.ctx.workspaceRegistry.list()
+    const defaultPath = firstWorkspace === undefined ? undefined : workspaceMainDirectory(scaffold, firstWorkspace)
     if (defaultPath === undefined) throw new Error('first use did not register the default workspace')
     await workspace.click()
     await page.getByRole('menuitem').getByTitle(defaultPath, { exact: true }).waitFor()
@@ -207,22 +311,23 @@ it('creates from a paused empty state, selects the task, and saves an inline edi
     await detail.getByText('待创建', { exact: true }).waitFor()
     const task = (await scaffold.ctx.schedule.catalog()).find(task => task.title === 'AI 新闻简报')
     if (task === undefined || task.target.kind !== 'new_once') throw new Error('manual task was not created with the reusable target')
-    expect(task.target.create.cwd).toBe(defaultPath)
+    // The task names the Workspace by id; its directory is read from the Workspace at each delivery.
+    expect(task.target.create).toEqual({ workspaceId: firstWorkspace?.id })
     expect(await detail.getByRole('button', { name: '保存修改', exact: true }).isDisabled()).toBe(true)
-    await detail.getByRole('textbox', { name: '自动化任务内容', exact: true }).fill('整理过去 24 小时的 AI 新闻，附原文链接，按重要性排序。')
+    await detail.getByRole('textbox', { name: '内容', exact: true }).fill('整理过去 24 小时的 AI 新闻，附原文链接，按重要性排序。')
     expect(await detail.getByRole('button', { name: '暂停任务', exact: true }).isDisabled()).toBe(true)
     await manager.getByRole('button', { name: '关闭详情', exact: true }).click()
     await manager.getByRole('list', { name: '任务列表', exact: true }).getByRole('button', { name: task.title, exact: true }).click()
-    expect(await detail.getByRole('textbox', { name: '自动化任务内容', exact: true }).inputValue())
+    expect(await detail.getByRole('textbox', { name: '内容', exact: true }).inputValue())
       .toBe('整理过去 24 小时的 AI 新闻，附原文链接，按重要性排序。')
     await detail.getByRole('button', { name: '保存修改', exact: true }).click()
     await expect.poll(() => detail.getByRole('button', { name: '保存修改', exact: true }).isDisabled()).toBe(true)
-    expect(await detail.getByRole('textbox', { name: '自动化任务内容', exact: true }).inputValue())
+    expect(await detail.getByRole('textbox', { name: '内容', exact: true }).inputValue())
       .toBe('整理过去 24 小时的 AI 新闻，附原文链接，按重要性排序。')
     const saved = await scaffold.ctx.schedule.view({ id: task.id })
     if ('code' in saved) throw new Error('edited task was not retained')
     expect(saved.prompt).toBe('整理过去 24 小时的 AI 新闻，附原文链接，按重要性排序。')
-    await detail.getByRole('textbox', { name: '自动化任务名称', exact: true }).fill('本地简报草稿')
+    await detail.getByRole('textbox', { name: '名称', exact: true }).fill('本地简报草稿')
     const remote = await scaffold.ctx.schedule.edit({ id: task.id, action: 'update',
       expectedUpdatedAt: saved.updatedAt ?? null, patch: { prompt: '来自其他窗口的新指令' } })
     expect(remote).toMatchObject({ prompt: '来自其他窗口的新指令' })
@@ -233,7 +338,7 @@ it('creates from a paused empty state, selects the task, and saves an inline edi
     for (const dark of [false, true]) {
       await page.evaluate(dark => document.body.toggleAttribute('data-ds-dark-theme', dark), dark)
       const [box, field, message, action] = await Promise.all([
-        notice.boundingBox(), detail.getByRole('textbox', { name: '自动化任务名称', exact: true }).locator('..').boundingBox(),
+        notice.boundingBox(), detail.getByRole('textbox', { name: '名称', exact: true }).locator('..').boundingBox(),
         detail.getByRole('alert').boundingBox(), recovery.boundingBox(),
       ])
       expect(box).not.toBeNull()
@@ -253,10 +358,10 @@ it('creates from a paused empty state, selects the task, and saves an inline edi
     expect(palettes[0]).not.toEqual(palettes[1])
     await page.evaluate(() => { document.body.removeAttribute('data-ds-dark-theme') })
     expect(await detail.getByRole('button', { name: '保存修改', exact: true }).isDisabled()).toBe(true)
-    expect(await detail.getByRole('textbox', { name: '自动化任务内容', exact: true }).inputValue()).toBe(saved.prompt)
+    expect(await detail.getByRole('textbox', { name: '内容', exact: true }).inputValue()).toBe(saved.prompt)
     await detail.getByRole('button', { name: '保留修改并复核', exact: true }).click()
-    expect(await detail.getByRole('textbox', { name: '自动化任务名称', exact: true }).inputValue()).toBe('本地简报草稿')
-    expect(await detail.getByRole('textbox', { name: '自动化任务内容', exact: true }).inputValue()).toBe('来自其他窗口的新指令')
+    expect(await detail.getByRole('textbox', { name: '名称', exact: true }).inputValue()).toBe('本地简报草稿')
+    expect(await detail.getByRole('textbox', { name: '内容', exact: true }).inputValue()).toBe('来自其他窗口的新指令')
     expect(await scaffold.ctx.schedule.view({ id: task.id })).toMatchObject({ title: task.title })
     await detail.getByRole('button', { name: '保存修改', exact: true }).click()
     await detail.getByRole('heading', { name: '本地简报草稿', exact: true }).waitFor()
@@ -264,22 +369,23 @@ it('creates from a paused empty state, selects the task, and saves an inline edi
     expect(await detail.evaluate(element => element === document.activeElement)).toBe(true)
     await manager.getByRole('button', { name: '选择创建方式', exact: true }).click()
     await page.getByRole('menuitem', { name: '手动创建', exact: true }).click()
-    await dialog.getByRole('textbox', { name: '自动化任务名称', exact: true }).fill('检查最新进展')
-    await dialog.getByRole('textbox', { name: '自动化任务内容', exact: true }).fill('汇总最近的更新')
+    await dialog.getByRole('textbox', { name: '名称', exact: true }).fill('检查最新进展')
+    await dialog.getByRole('textbox', { name: '内容', exact: true }).fill('汇总最近的更新')
     await dialog.getByRole('button', { name: /^重复 / }).click()
     await page.getByRole('menuitem', { name: '每 N 分钟', exact: true }).click()
     await dialog.getByRole('spinbutton', { name: '重复间隔', exact: true }).fill('5')
-    await dialog.getByRole('button', { name: /^执行位置 / }).click()
-    await page.getByRole('menuitem', { name: '每次新建会话 每次运行都创建独立会话', exact: true }).click()
+    await dialog.getByRole('button', { name: /^会话 / }).click()
+    await page.getByRole('menuitem', { name: '每次新建 每次运行都创建独立会话', exact: true }).click()
     await dialog.getByText('运行间隔至少 1分钟', { exact: true }).waitFor()
     const beforeCreate = Date.now()
     await dialog.getByRole('button', { name: '创建', exact: true }).click()
     await detail.getByRole('heading', { name: '检查最新进展', exact: true }).waitFor()
+    const afterCreate = Date.now()
     const intervalTask = (await scaffold.ctx.schedule.catalog()).find(item => item.title === '检查最新进展')
     if (intervalTask === undefined) throw new Error('interval task was not created')
     expect(intervalTask.target.kind).toBe('new')
     expect(Date.parse(intervalTask.scheduledAt) - beforeCreate).toBeGreaterThan(240_000)
-    expect(Date.parse(intervalTask.scheduledAt) - beforeCreate).toBeLessThanOrEqual(300_000)
+    expect(Date.parse(intervalTask.scheduledAt) - afterCreate).toBeLessThanOrEqual(300_000)
     await detail.getByRole('button', { name: '暂停任务', exact: true }).click()
     await detail.getByRole('button', { name: '恢复任务', exact: true }).waitFor()
     expect(await detail.getByText('待创建', { exact: true }).count()).toBe(0)
@@ -305,9 +411,9 @@ it('creates and edits Custom Cron through the built UI while retaining its expli
     const manager = page.getByTestId('task-manager-page')
     await manager.getByRole('button', { name: '选择创建方式', exact: true }).click()
     await page.getByRole('menuitem', { name: '手动创建', exact: true }).click()
-    const dialog = manager.getByRole('complementary', { name: '手动创建', exact: true })
-    await dialog.getByRole('textbox', { name: '自动化任务名称', exact: true }).fill('Cron deployment check')
-    await dialog.getByRole('textbox', { name: '自动化任务内容', exact: true }).fill('Check the deployment status.')
+    const dialog = manager.getByRole('complementary', { name: '新建自动化任务', exact: true })
+    await dialog.getByRole('textbox', { name: '名称', exact: true }).fill('Cron deployment check')
+    await dialog.getByRole('textbox', { name: '内容', exact: true }).fill('Check the deployment status.')
     await dialog.getByRole('button', { name: /^重复 / }).click()
     await page.getByRole('menuitem', { name: '自定义', exact: true }).click()
     await dialog.getByRole('textbox', { name: '自定义', exact: true }).fill('0 9 * * 1-5')

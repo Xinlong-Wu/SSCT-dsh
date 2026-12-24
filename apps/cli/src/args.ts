@@ -1,17 +1,7 @@
 /**
- * Commander adapter for the `dsh` command line.
- *
- * The launcher parses only what it owns — which profile to boot, which extra
- * patch overlays to apply, and the config dumps — and hands **everything after
- * its own flags** to the booted tree verbatim, where injected app plugins parse
- * their own flag families and print their own `--help` (see
- * `@deepseek-ai/dsh-cmdline`). Launcher flags therefore come first: the first
- * token this parser does not recognize starts the inner arguments, so
- * `dsh --profile tui --resume abc` boots the tui profile with `--resume abc`,
- * and `dsh --profile web -h` prints the web app's help, not this one's.
- *
- * `dsh <name>` abbreviates `dsh --profile <name>`; `plugin` manages a profile's
- * plugin dependencies by forwarding to pnpm.
+ * Parses launcher flags only up to the first unrecognized token. Forward the remainder verbatim so the
+ * selected app owns its flags, help text and parse errors.
+ * @see [App arguments](../README.md#app-arguments)
  * @module @deepseek-ai/dsh/args
  */
 
@@ -57,8 +47,18 @@ interface PluginInvocation {
   args: string[]
 }
 
-/** The resolved `dsh` invocation. Help, version, and errors exit inside {@link parseDshArgs}. */
-export type DshInvocation = ProfileInvocation | DumpConfigInvocation | DumpConfigSchemaInvocation | PluginInvocation
+/**
+ * {@link parseDshArgs} has already printed help, the version, or usage
+ * diagnostics. The caller sets `process.exitCode` and returns so Node drains
+ * V8 background tasks instead of blocking in `process.exit`.
+ */
+interface ExitInvocation {
+  mode: 'exit'
+  exitCode: number
+}
+
+/** The resolved `dsh` invocation. */
+export type DshInvocation = ProfileInvocation | DumpConfigInvocation | DumpConfigSchemaInvocation | PluginInvocation | ExitInvocation
 
 /** Launcher flags for profile boot and configuration dumps. */
 interface BootOptions {
@@ -136,8 +136,8 @@ function resolveBoot(program: Command, profile: string, options: BootOptions, ar
 }
 
 /**
- * Resolve argv into one invocation, or print and exit for help, version, or an
- * error.
+ * Resolve argv into one invocation; help, version, and usage errors are printed
+ * before returning an `exit` invocation with the intended status code.
  * @param argv - arguments after the Node binary and script.
  * @param version - version string printed by `--version`.
  * @param manageDesktopProfile - permit Desktop's installed carrier to manage its reserved profile's plugins.
@@ -208,7 +208,12 @@ export function parseDshArgs(argv: readonly string[], version: string, manageDes
       : argv
     program.parse(expanded, { from: 'user' })
   } catch (error) {
-    return process.exit(error instanceof CommanderError ? error.exitCode : 1)
+    // `.exitOverride()` throws `CommanderError` after writing `--version`, `--help`,
+    // or usage diagnostics. Returning lets Node service foreground V8 GC requests
+    // from background compiler threads instead of deadlocking in `process.exit`.
+    /* v8 ignore next -- exitOverride turns every Commander exit into CommanderError */
+    if (!(error instanceof CommanderError)) throw error
+    return { mode: 'exit', exitCode: error.exitCode }
   }
   /* v8 ignore next -- an action resolves or Commander throws */
   if (resolved === undefined) throw new Error('dsh: no invocation resolved')

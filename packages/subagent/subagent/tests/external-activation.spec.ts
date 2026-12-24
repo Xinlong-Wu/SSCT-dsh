@@ -4,20 +4,24 @@ import { mountWorkingDirectoryFixture } from './working-directory-fixture.ts'
 
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SubagentRuntime from '../src/index.ts'
 import { TestSessionQuery } from './test-session-query.ts'
 import type { SubagentStartRequest, SubagentCapabilities, SubagentResult, SubagentRun } from '../src/types.ts'
 import { externalTestParent } from './external-activation-helpers.ts'
 import { subagentManager } from './manager-internals.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 
 const capabilities: SubagentCapabilities = {
-  agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false,
+  agentOptions: false, agentPreset: false, depthLimit: false,
 }
 
 async function setup(start: (request: SubagentStartRequest) => Promise<SubagentRun>) {
   const ctx = new Context()
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await mountWorkingDirectoryFixture(ctx)
   await ctx.plugin(SubagentRuntime)
@@ -27,11 +31,12 @@ async function setup(start: (request: SubagentStartRequest) => Promise<SubagentR
   const controller = new AbortController()
   return {
     ctx, parent, controller,
-    start: (delivery: 'parent' | 'caller' = 'caller') => ctx.subagents.startActivation({
+    start: (delivery: 'parent' | 'caller' = 'caller', name?: string) => ctx.subagents.startActivation({
       provider: 'external', label: 'External work', signal: controller.signal, delivery,
+      ...name === undefined ? {} : { name },
       parent, prompt: [{ type: 'text', text: 'Work independently' }],
     }),
-    records: () => ctx.sessionProjections.snapshot(parent.session, ['subagentCatalog']).values.subagentCatalog,
+    records: () => ctx.sessionProjections.getProjections(parent.session, ['subagentCatalog']).values.subagentCatalog,
   }
 }
 
@@ -40,13 +45,12 @@ function execution() {
   const cleanup = Promise.withResolvers<undefined>()
   const cleaning = Promise.withResolvers<undefined>()
   const dispose = vi.fn(() => { cleaning.resolve(undefined); return cleanup.promise })
-  const run: SubagentRun = { id: SessionId('external-task'), result: result.promise, dispose }
+  const run: SubagentRun = { id: brandString<SessionId>('external-task'), result: result.promise, dispose }
   return { result, cleanup, cleaning, dispose, run }
 }
 
 const completed: SubagentResult = {
   output: [{ type: 'text', text: 'Reviewed three files.' }],
-  structured: { files: 3 },
   stopReason: 'completed',
 }
 
@@ -87,7 +91,7 @@ describe('external subagent activations', () => {
         signal.addEventListener('abort', () => { backend.result.resolve({ output: [], stopReason: 'aborted' }) }, { once: true })
         return backend.run
       })
-      const session = fixture.ctx.sessions.create(SessionId('publication-parent'))
+      const session = await createLiveSession(fixture.ctx, { id: brandString<SessionId>('publication-parent') })
       const parent = { ...fixture.parent, id: session.id, session }
       const detachParent = fixture.ctx.agents.enter(parent)
       let detachReplacement: (() => void) | undefined
@@ -109,7 +113,7 @@ describe('external subagent activations', () => {
         })).rejects.toMatchObject({ code: change === 'drain' ? 'DRAINING' : 'UNAUTHORIZED' })
         await drain
         expect(backend.dispose).toHaveBeenCalledTimes(1)
-        expect(fixture.ctx.sessionProjections.snapshot(session, ['subagentCatalog']).values.subagentCatalog).toEqual([])
+        expect(fixture.ctx.sessionProjections.getProjections(session, ['subagentCatalog']).values.subagentCatalog).toEqual([])
         expect(parent.inbox.nextTurn).toEqual([])
       } finally {
         detachReplacement?.()
@@ -203,7 +207,7 @@ describe('external subagent activations', () => {
     const result = Promise.withResolvers<SubagentResult>()
     const dispose = vi.fn(async () => { result.resolve({ output: [], stopReason: 'aborted' }) })
     const fixture = await setup(async () => ({
-      id: SessionId('dispose-settled'), result: result.promise, dispose,
+      id: brandString<SessionId>('dispose-settled'), result: result.promise, dispose,
     }))
     const activation = await fixture.start()
     await activation.dispose()
@@ -298,7 +302,6 @@ describe('external subagent activations', () => {
       })
       const text = notice.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
       expect(text).toContain('Reviewed three files.')
-      expect(text).toContain('Structured result: {"files":3}')
       expect(text).toContain('External transport failed.')
       expect(text).not.toContain('follow-up')
     }
@@ -335,7 +338,6 @@ describe('external subagent activations', () => {
       const text = notice.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
       expect(text).toContain('finished')
       expect(text).toContain('Reviewed three files.')
-      expect(text).toContain('Structured result: {"files":3}')
       expect(text).not.toContain('failed before it finished')
       expect(text).not.toContain('SECRET_TOKEN')
       expect(text).not.toContain('/private/path')
@@ -349,8 +351,10 @@ it('records external membership at creation without publishing settlement update
   const backend = execution()
   const fixture = await setup(async () => backend.run)
   const snapshots: unknown[] = []
-  fixture.ctx.sessionProjections.snapshot(fixture.parent.session)
-  const unsubscribe = fixture.ctx.sessionProjections.onChanged(() => { snapshots.push(fixture.records()) })
+  fixture.ctx.sessionProjections.getProjections(fixture.parent.session)
+  const unsubscribe = fixture.ctx.sessionProjections.onChanged((_s, key) => {
+    if (key === 'subagentCatalog') snapshots.push(fixture.records())
+  })
   try {
     const activation = await fixture.start('parent')
     const expected = { id: activation.childId, mode: 'external', label: 'External work' }
@@ -373,7 +377,7 @@ it('refuses a reserved Session id for an external provider before dispatch', asy
   const start = vi.fn()
   const fixture = await setup(start)
   await expect(fixture.ctx.subagents.startActivation({
-    provider: 'external', childId: SessionId('reserved'), label: 'External', delivery: 'parent',
+    provider: 'external', childId: brandString<SessionId>('reserved'), label: 'External', delivery: 'parent',
     signal: fixture.controller.signal, parent: fixture.parent, prompt: [],
   })).rejects.toMatchObject({ code: 'UNSUPPORTED_CAPABILITY' })
   expect(start).not.toHaveBeenCalled()
@@ -388,4 +392,43 @@ it.each(['completed', 'aborted'] as const)('reports external %s without offering
   await activation.dispose()
   expect(JSON.stringify(fixture.parent.inbox.nextTurn)).toContain(stopReason === 'completed' ? 'cannot receive follow-up messages' : 'was stopped before it finished')
   expect(JSON.stringify(fixture.parent.inbox.nextTurn)).not.toContain('send it more')
+})
+
+it('records a parent-delivered external run under its requested name', async () => {
+  const backend = execution()
+  const fixture = await setup(async () => backend.run)
+  const activation = await fixture.start('parent', 'auditor')
+  expect(activation.name).toBe('auditor')
+  expect(fixture.records()).toMatchObject([{ id: activation.childId, mode: 'external', name: 'auditor' }])
+  backend.result.resolve(completed)
+  backend.cleanup.resolve(undefined)
+  await activation.dispose()
+})
+
+it('resolves a named external run but not a path below it', async () => {
+  const backend = execution()
+  const fixture = await setup(async () => backend.run)
+  const activation = await fixture.start('parent', 'auditor')
+  const signal = new AbortController().signal
+  expect(await fixture.ctx.subagents.resolveName(fixture.parent, 'auditor', signal)).toBe(activation.childId)
+  // The external run owns no local Session, so a further segment cannot name a descendant.
+  await expect(fixture.ctx.subagents.resolveName(fixture.parent, 'auditor/deeper', signal))
+    .rejects.toMatchObject({ code: 'AGENT_NAME_NOT_FOUND' })
+  backend.result.resolve(completed)
+  backend.cleanup.resolve(undefined)
+  await activation.dispose()
+})
+
+it('rejects a name for a caller-delivered external run that never enters the catalog', async () => {
+  const start = vi.fn<(request: SubagentStartRequest) => Promise<SubagentRun>>()
+  const fixture = await setup(start)
+  await expect(fixture.start('caller', 'auditor')).rejects.toMatchObject({ code: 'UNSUPPORTED_CAPABILITY' })
+  expect(start).not.toHaveBeenCalled()
+  const backend = execution()
+  start.mockResolvedValue(backend.run)
+  const unnamed = await fixture.start('caller')
+  expect(unnamed.name).toBe(unnamed.childId)
+  backend.result.resolve(completed)
+  backend.cleanup.resolve(undefined)
+  await unnamed.dispose()
 })

@@ -1,28 +1,8 @@
 /**
- * The web search and fetch page's staged form over three settings namespaces:
- * `web`, whose `searchProvider` and `fetchProvider` the two provider menus
- * write, `web-deepseek-api` for the DeepSeek Search and Fetch APIs, and
- * `web-search-deepseek` for legacy Messages search.
- *
- * A selection equal to the deployment's composed value clears the override
- * instead of storing a copy of it, and while the deployment composes no
- * provider for a capability its menu also offers automatic selection, which
- * clears the override. The menus offer the providers the Host reports through
- * `web/listProviders`, the official ones first in a fixed order and the rest
- * in registration order, plus a selected id the Host no longer registers. A
- * failed read is reported on the page with a retry.
- *
- * The DeepSeek Search and Fetch APIs take no credential settings here: they
- * follow the DeepSeek credential of the conversation, and their own endpoint
- * fields are YAML-only. Legacy Messages search keeps its key control.
- *
- * The legacy key's literal never rides a response, so the page learns only
- * whether one is configured and writes it through the credentials domain,
- * addressed by the reference `web-search-deepseek.apiKeyEnv` names. A key
- * draft belongs to the reference its control addressed when it was typed: it
- * is dropped when that reference changes or the page stops showing the
- * control, and a save writes it under that reference. The key is still staged
- * with the rest of the form, so one save covers everything the page shows.
+ * Stages provider, billing and legacy key changes together. Selecting a deployment default clears the
+ * override. Endpoint overrides are read-only here. Never save a legacy key draft after its credential
+ * reference changes or its control disappears.
+ * @see [Understand the implementation](../../README.md#understand-the-implementation)
  */
 
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
@@ -33,7 +13,7 @@ import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client
 import {
   SettingsFormModel, settingsNumberField, settingsTextField,
   type SettingsFieldState, type SettingsFormActions, type SettingsFormShell, type SettingsFormScope,
-} from '@deepseek-ai/dsh-client-ui-primitives'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 
 /**
  * Namespaces this page edits. Spelled here rather than imported: a client
@@ -95,10 +75,38 @@ export interface WebLegacySettings {
   maxUses?: number
 }
 
+/** Credential a DeepSeek Search or Fetch API capability sends, as `web-deepseek-api` names it. */
+export type WebBilling = 'auto' | 'account' | 'api-key'
+
 /** The Search and Fetch API fields this page edits. */
 export interface WebApiSettings {
   /** Search API results per search. */
   count?: number
+  /** Credential the Search API sends. */
+  searchBilling?: WebBilling
+  /** Credential the Fetch API sends. */
+  fetchBilling?: WebBilling
+  /** Search API base set in YAML; read only, and it overrides {@link searchBilling}. */
+  readonly searchBaseURL?: string
+  /** Search API credential reference set in YAML; read only, and it overrides {@link searchBilling}. */
+  readonly searchApiKeyEnv?: string
+  /** Fetch API base set in YAML; read only, and it overrides {@link fetchBilling}. */
+  readonly fetchBaseURL?: string
+  /** Fetch API credential reference set in YAML; read only, and it overrides {@link fetchBilling}. */
+  readonly fetchApiKeyEnv?: string
+}
+
+/** One capability's billing menu. */
+export interface WebBillingState {
+  /** The staged billing; a section that carries none reads as `auto`. */
+  value: WebBilling
+  /** Whether saving would leave a user-layer entry for this field. */
+  overridden: boolean
+  /**
+   * Names of the capability's non-empty own endpoint fields, base URL first. While any is set, the provider ignores
+   * billing and the menu is locked.
+   */
+  advancedOverride: readonly string[]
 }
 
 /** One entry of a provider menu. */
@@ -150,12 +158,18 @@ export interface WebSearchCardState extends SettingsFormShell {
    * incomplete.
    */
   providersFailed: boolean
+  /** Both menus share the same pending provider read. */
+  providersRetrying: boolean
   /** The Search section. */
   search: WebProviderSectionState<WebSearchKind>
   /** The Fetch section. */
   fetch: WebProviderSectionState<WebFetchKind>
   /** Search API results per search, shown in the Search section while it selects the DeepSeek Search API. */
   count: SettingsFieldState
+  /** Search API billing, present only while the Search section selects the DeepSeek Search API. */
+  searchBilling: WebBillingState | undefined
+  /** Fetch API billing, present only while the Fetch section selects the DeepSeek Fetch API. */
+  fetchBilling: WebBillingState | undefined
   /** Legacy Messages endpoint. */
   messagesBaseURL: SettingsFieldState
   /** Legacy server-side search limit. */
@@ -176,10 +190,23 @@ export interface WebSearchCardFace extends Pick<SettingsFormActions, 'save' | 'd
   resetField: (field: WebSectionField) => void
   /** Stage one provider selection; the empty id stages automatic selection. */
   selectProvider: (field: keyof WebProviderSelection, id: string) => void
+  /** Stage one capability's billing; the composed billing clears the override. */
+  selectBilling: (capability: WebBillingCapability, billing: WebBilling) => void
   /** Re-read the registered providers after a failed read. */
   retryProviders: () => void
   /** Resolve a provider description to the active language. */
   resolveText: (text: NonNullable<WebProviderOption['description']>) => string
+}
+
+/** A capability whose DeepSeek API has a billing menu. */
+type WebBillingCapability = 'search' | 'fetch'
+
+/** Billing values the Host accepts. */
+const BILLINGS: readonly string[] = ['auto', 'account', 'api-key'] satisfies readonly WebBilling[]
+
+/** Whether `text` names a billing the Host accepts. */
+function isBilling(text: string): text is WebBilling {
+  return BILLINGS.includes(text)
 }
 
 /** Settings scopes for the namespaces the page edits. */
@@ -222,15 +249,16 @@ export class WebSearchCardController {
   private droppingDraft = false
   private providers: ProviderList | undefined
   private providersFailed = false
+  private providersRetrying = false
   private providerReadSequence = 0
   private selectionServed = false
   private disposed = false
 
   /**
    * @param scopes - the bound settings scopes for the page's namespaces.
-   * @param ctx - the page plugin's context, whose `remote.credentials` namespace
+   * @param ctx - the page plugin's context, whose `remote:credentials` namespace
    * answers for the credential the legacy key control references, and whose
-   * `remote.web` namespace lists the registered providers.
+   * `remote:web` namespace lists the registered providers.
    */
   constructor(
     private readonly scopes: WebSearchCardScopes,
@@ -251,6 +279,8 @@ export class WebSearchCardController {
           return Number.isInteger(value) && value >= 1 && value <= 50 ? { kind: 'set', value } : undefined
         },
       },
+      // Drafts come only from selectBilling, which stages a billing the Host accepts.
+      settingsTextField('searchBilling'), settingsTextField('fetchBilling'),
     ])
     this.legacy = new SettingsFormModel(scopes.legacy, [
       settingsTextField('baseURL'),
@@ -399,6 +429,7 @@ export class WebSearchCardController {
       ...shell,
       selectionBlocked: shell.invalid || shell.failed,
       providersFailed: this.providersFailed,
+      providersRetrying: this.providersRetrying,
       search: {
         selected: searchSelected,
         options: this.options('search', searchSelected),
@@ -412,10 +443,21 @@ export class WebSearchCardController {
         auto: base?.fetchProvider === undefined,
       },
       count: this.api.field('count'),
+      searchBilling: this.searchKind() === 'deepseek' ? this.billing('search') : undefined,
+      fetchBilling: this.fetchKind() === 'deepseek' ? this.billing('fetch') : undefined,
       messagesBaseURL: this.legacy.field('baseURL'),
       maxUses: this.legacy.field('maxUses'),
       legacyKey: this.keyShown() ? { ...this.selection.field(API_KEY_FIELD), ...this.credential } : undefined,
     }
+  }
+
+  /** One capability's billing as its menu renders it. */
+  private billing(capability: WebBillingCapability): WebBillingState {
+    const field = this.api.field(`${capability}Billing`)
+    const section = this.scopes.api.getSnapshot().value
+    const advancedOverride = ([`${capability}BaseURL`, `${capability}ApiKeyEnv`] as const)
+      .filter(name => (section?.[name] ?? '') !== '')
+    return { value: isBilling(field.text) ? field.text : 'auto', overridden: field.overridden, advancedOverride }
   }
 
   /**
@@ -430,10 +472,15 @@ export class WebSearchCardController {
   private async readProviders(): Promise<void> {
     if (this.disposed) return
     const sequence = ++this.providerReadSequence
+    if (this.providersFailed && !this.providersRetrying) {
+      this.providersRetrying = true
+      this.publish()
+    }
     const response = await this.ctx.remote.web.listProviders()
     // oxlint-disable-next-line typescript/no-unnecessary-condition -- dispose() can run during the await.
     if (this.disposed || sequence !== this.providerReadSequence) return
     if (response.ok) this.providers = response.value
+    this.providersRetrying = false
     this.providersFailed = !response.ok
     this.publish()
   }
@@ -528,6 +575,7 @@ export class WebSearchCardController {
         form.actions().resetField(field === 'messagesBaseURL' ? 'baseURL' : field)
       },
       selectProvider: (field, id) => { this.select(field, id) },
+      selectBilling: (capability, billing) => { this.selectBilling(capability, billing) },
       retryProviders: () => { this.refreshProviders() },
       resolveText: text => this.ctx.locale.resolveText(text),
       save: () => { void this.save() },
@@ -548,6 +596,19 @@ export class WebSearchCardController {
     const composed = (this.scopes.web.getSnapshot().base as WebProviderSelection | undefined)?.[field]
     if (id === '' || composed === id) this.selection.actions().resetField(field)
     else this.selection.actions().edit(field, id)
+  }
+
+  /**
+   * Stage one capability's billing. A billing equal to the composed one, which
+   * is `auto` when the deployment composes none, clears the override.
+   * @param capability - the capability whose billing changes.
+   * @param billing - the billing to stage.
+   */
+  private selectBilling(capability: WebBillingCapability, billing: WebBilling): void {
+    const field = `${capability}Billing` as const
+    const composed = (this.scopes.api.getSnapshot().base as WebApiSettings | undefined)?.[field] ?? 'auto'
+    if (composed === billing) this.api.actions().resetField(field)
+    else this.api.actions().edit(field, billing)
   }
 
   /**

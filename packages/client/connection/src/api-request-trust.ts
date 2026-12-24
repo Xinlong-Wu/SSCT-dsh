@@ -1,15 +1,7 @@
 /**
- * Browser-trust fence for every /api request. Defends the two confused-deputy
- * paths a browser opens against a local HTTP API — DNS rebinding (Host names
- * the attacker's domain while the socket reaches this server) and cross-site
- * requests fired from a malicious page. The Host fence binds every request,
- * browser-looking or not: over plain HTTP a browser attaches neither Origin
- * nor Fetch-Metadata to reads (images and navigations — those headers go only
- * to trustworthy destinations), so an unmarked request may still be a rebound
- * browser read and Host is the one header rebinding cannot forge. Non-browser
- * and remote clients pass the same fence via loopback, the listener's bind IP
- * literal, or a declared `trustedHosts` authority. Binding policy belongs to
- * the webserver config; this fence never establishes identity.
+ * Checks Host even without Origin or Fetch Metadata because plain HTTP browser reads can omit both. This
+ * limits DNS rebinding and cross-site requests. Peer authentication remains separate.
+ * @see [Browser authentication and request trust](../README.md#browser-authentication-and-request-trust)
  */
 
 import { isLoopbackHostname } from './loopback-hostname.ts'
@@ -111,7 +103,7 @@ function isBindAddressAuthority(hostUrl: URL, bindHost: string | undefined): boo
 }
 
 /**
- * Decide whether one /api request may reach the RPC bridge.
+ * Decide whether one request satisfies the deployment's source policy.
  * @param request - Node HTTP or Fetch request facts (headers).
  * @param trustedHosts - non-loopback authorities this deployment serves: exact `host:port`, or port-less `host` matching any port.
  * @param bindHost - the listener's own bind IP literal, accepted on any port independently of `trustedHosts`.

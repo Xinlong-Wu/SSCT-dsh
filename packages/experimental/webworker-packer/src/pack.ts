@@ -1,18 +1,7 @@
 /**
- * VFS image packer: turns a package roster plus a package index into the single
- * gzip-compressed tar the browser runtime inflates and mounts as its filesystem,
- * and the lazy archives beside it.
- *
- * Nothing is compiled here. The image carries the repository's real build products,
- * so a preview deployment debugs exactly what the served deployment ships. What the
- * pass does add is the pack-time module transform and the manifest that records the
- * wrapper contract it was transformed against. No composed configuration is packed:
- * the worker host composes the profile's bundle layers from the packages the roster
- * materializes, as the served launcher does.
- *
- * This module holds no repository knowledge: paths, globs, and the roster come in as
- * parameters, so the same library packs a different tree by being called
- * differently. Locating those inputs is the CLI's job.
+ * Packs built artifacts into a gzip image and lazy archives. Record the module transform version in the
+ * manifest. Leave bundle composition to the worker so it uses the same profile logic as the launcher.
+ * @see [Use this package](../README.md#use-this-package)
  * @module @deepseek-ai/dsh-experimental-webworker-packer/src/pack
  */
 import { createHash } from 'node:crypto'
@@ -28,9 +17,9 @@ import {
   type ImageLazyArchive, type ImageManifest,
 } from '@deepseek-ai/dsh-experimental-webworker-runtime'
 import picomatch from 'picomatch'
-import yaml from 'js-yaml'
-import { entryListSchema, type PatchOptions } from '@deepseek-ai/cordis-plugin-include'
-import { PROFILE_PATCH_FILENAME } from '@deepseek-ai/dsh-app-boot'
+import { parseEntryYaml, stringifyEntryYaml, type PatchOptions } from '@deepseek-ai/cordis-plugin-include'
+import { PROFILE_PATCH_FILENAME, PROFILES_DIR } from '@deepseek-ai/dsh-app-boot'
+import { CLIENT_CHUNK_FILE } from '@deepseek-ai/dsh-client-modules/src/chunks.ts'
 import { WRAPPER_CONTRACT, type ImageFiles, type TransformOutcome } from './transform-image.ts'
 import { EXCLUDE, EXCLUDE_WORKSPACE, IMAGE_ENTRY_SEEDS, PAGE_ASSETS } from './rules.ts'
 
@@ -41,6 +30,16 @@ export const MANIFEST_PATH: string = IMAGE_MANIFEST_PATH
 
 /** Image path of the home patch: `$DSH_HOME/cordis.patch.yml` under the Worker home. */
 export const HOME_PATCH_PATH = `${IMAGE_HOME_DIRECTORY}/${PROFILE_PATCH_FILENAME}`
+
+/**
+ * Image path of one profile's patch: `$DSH_HOME/profiles/<profile>/cordis.patch.yml` under the Worker home. The image's
+ * app-boot keeps an existing patch when it initializes the profile, and ConfigEditor writes this file.
+ * @param profile - Profile name.
+ * @returns Image path of the profile patch.
+ */
+export function profilePatchPath(profile: string): string {
+  return `${IMAGE_HOME_DIRECTORY}/${PROFILES_DIR}/${profile}/${PROFILE_PATCH_FILENAME}`
+}
 
 /** Exclude matcher over tree-root-relative paths ({@link EXCLUDE}). */
 const excluded = picomatch([...EXCLUDE], { dot: true })
@@ -100,6 +99,11 @@ export interface PackOptions {
   readonly emptyDirectories?: readonly string[]
   /** Patch rows written to {@link HOME_PATCH_PATH}, which the image's app-boot reads as the home layer. */
   readonly homePatch?: readonly PatchOptions[]
+  /**
+   * Patch rows written to {@link profilePatchPath} for {@link profile}: the editable profile layer the image's app-boot
+   * reads after the bundle layers and before the home layer.
+   */
+  readonly profilePatch?: readonly PatchOptions[]
   /**
    * Extra sweep roots: image specifiers requested by code outside the image.
    * Defaults to the worker assembly's own entries.
@@ -207,7 +211,7 @@ function treeRosterOf(root: string): string[] {
         continue
       }
       if (!entry.name.endsWith('.yml') && !entry.name.endsWith('.yaml')) continue
-      collectModuleNames(yaml.load(readFileSync(absolute, 'utf8'), { schema: entryListSchema }), names)
+      collectModuleNames(parseEntryYaml(readFileSync(absolute, 'utf8')), names)
     }
   }
   walk(root)
@@ -323,15 +327,8 @@ interface SweepOutcome {
 const DANGLING_SOURCE_MAP = /\n\/\/# sourceMappingURL=\S+\s*$/
 
 /**
- * Name one JavaScript entry for the debugger: append the `sourceURL` magic
- * comment V8 stacks and DevTools read, so the entry shows under its
- * repository path instead of as an anonymous VM script (worker `new Function`
- * bodies) or blob entry (page bundles). A trailing `sourceMappingURL` comment
- * is stripped first — its `.map` never ships, and once the script has a name
- * the debugger would resolve the reference against it and report a load
- * failure per script. Only the final line is touched, so every other line
- * keeps its number; evaluation cost stays at pack time, where the names are
- * already deterministic.
+ * Name packed scripts by repository path for debugger stacks. Strip the trailing map reference because
+ * maps do not ship. Preserve every other line number.
  * @param bytes - Entry body as the image would otherwise hold it.
  * @param name - Debugger name for the entry.
  * @param decoder - Shared UTF-8 decoder.
@@ -580,10 +577,19 @@ function materialize(
 }
 
 /**
- * Request form the dynamic Client build emits for a package-local chunk: a
- * literal `require.async("./client.<name>.js")`, served by the Host on demand.
+ * One relative string literal. The minifier may print it with any quote,
+ * including a template without substitutions.
  */
-const CHUNK_REQUEST = /\brequire\.async\(\s*(["'])(\.\/client\.[A-Za-z0-9][A-Za-z0-9._-]*\.js)\1\s*\)/g
+const RELATIVE_LITERAL = /(["'`])\.\/([^"'`]+)\1/g
+
+/**
+ * Request form the dynamic Client build emits for a package-local chunk: a
+ * literal `require.async("./client.<name>.js")`, served by the Host on demand,
+ * optionally followed by `{ deps: ["./client.<name>.js", …] }`, a prefetch hint
+ * naming the other chunks the request downloads in parallel. Only names that
+ * match `CLIENT_CHUNK_FILE` are chunk requests.
+ */
+const CHUNK_REQUEST = new RegExp(String.raw`\brequire\.async\(\s*${RELATIVE_LITERAL.source}\s*(?:,\s*\{\s*deps\s*:\s*\[([^\]]*)\]\s*\}\s*)?\)`, 'g')
 
 /**
  * Image paths every materialized package's `./client` export names, under any
@@ -609,7 +615,7 @@ function clientEntriesOf(files: ImageFiles, packages: Iterable<string>): Set<str
 }
 
 /**
- * Page chunks requested only through `require.async`, in path order.
+ * Page chunks requested only through `require.async` or its prefetch hints, in path order.
  * @param files - Image entries after the sweep.
  * @param eager - Eager Client entry paths, never lazy.
  * @returns Image paths to move into lazy archives.
@@ -622,12 +628,15 @@ function lazyChunksOf(files: ImageFiles, eager: ReadonlySet<string>): string[] {
     if (!pageAsset(name)) continue
     const directory = name.slice(0, name.lastIndexOf('/'))
     for (const match of decoder.decode(bytes).matchAll(CHUNK_REQUEST)) {
-      const request = match[2] as string
-      const target = `${directory}/${request.slice(2)}`
-      if (files[target] === undefined) {
-        throw new Error(`vfs image: ${name} requests chunk "${request}", which the package does not publish`)
+      const hinted = [...(match[3] ?? '').matchAll(RELATIVE_LITERAL)].map(literal => literal[2] as string)
+      for (const chunk of [match[2] as string, ...hinted]) {
+        if (!CLIENT_CHUNK_FILE.test(chunk)) continue
+        const target = `${directory}/${chunk}`
+        if (files[target] === undefined) {
+          throw new Error(`vfs image: ${name} requests chunk "./${chunk}", which the package does not publish`)
+        }
+        if (!eager.has(target)) lazy.add(target)
       }
-      if (!eager.has(target)) lazy.add(target)
     }
   }
   return [...lazy].sort()
@@ -640,15 +649,8 @@ const GZIP_OS_UNKNOWN = 255
 const GZIP_OS_OFFSET = 9
 
 /**
- * Compress the archive into one gzip member the same tree always produces
- * byte for byte.
- *
- * Two header fields would otherwise carry build facts: zlib writes no
- * modification time and no original file name for a buffer (`gzipSync` is handed
- * neither), and it fills the operating-system byte from the platform it was built
- * for, which would make the same tree pack differently on Linux and macOS. That
- * byte is overwritten with "unknown" — every gzip reader ignores it, and the
- * artifact stops depending on where it was packed.
+ * Fix the gzip OS byte to unknown so identical archives pack identically across platforms. Buffer
+ * compression already omits filenames and modification times.
  * @param archive - the ustar archive.
  * @returns the compressed image bytes.
  */
@@ -696,7 +698,10 @@ export function packVfsImage(options: PackOptions): PackResult {
     files[`node_modules/${installation.name}/package.json`] = readFileSync(installation.manifest)
   }
   if (options.homePatch !== undefined && options.homePatch.length > 0) {
-    files[HOME_PATCH_PATH] = encoder.encode(yaml.dump(options.homePatch, { schema: entryListSchema, noRefs: true }))
+    files[HOME_PATCH_PATH] = encoder.encode(stringifyEntryYaml(options.homePatch))
+  }
+  if (options.profilePatch !== undefined && options.profilePatch.length > 0) {
+    files[profilePatchPath(options.profile)] = encoder.encode(stringifyEntryYaml(options.profilePatch))
   }
 
   for (const tree of configTrees) collectTree(tree.directory, files, tree.mount, relativePath => !excluded(relativePath))

@@ -4,18 +4,19 @@ import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium, type Browser, type Page } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import { createLaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import {
   captureStableAria, compareOrRefreshGolden, launchWebScaffold, readPersistedEvents,
-  seedSession, watchConsole, webSnapshotMode, type WebScaffold,
+  seedSession, watchConsole, webSnapshotMode, workspaceMainDirectory, type WebScaffold,
 } from './scaffold.ts'
 import { connectFreshWorkspace } from './support.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 const root = fileURLToPath(new URL('./expected/shortcuts-workspace', import.meta.url))
 const seed = fileURLToPath(new URL('../../../snapshots/web/seeded-history/session.v3.jsonl', import.meta.url))
-const sourceId = SessionId('shortcuts-workspace-source')
+const sourceId = brandString<SessionId>('shortcuts-workspace-source')
 const mode = webSnapshotMode()
 
 describe.skipIf(mode === 'record')('web e2e: workspace shortcuts', () => {
@@ -130,10 +131,10 @@ describe.skipIf(mode === 'record')('web e2e: workspace shortcuts', () => {
 
     await bind('Add workspace')
     await page.keyboard.press('Meta+Shift+Comma')
-    const picker = page.getByRole('dialog', { name: 'Select Workspace Directory', exact: true })
+    const picker = page.getByRole('dialog', { name: 'Select folder', exact: true })
     await picker.waitFor()
     await page.keyboard.press('Meta+Shift+Comma')
-    expect(await page.getByRole('dialog', { name: 'Select Workspace Directory', exact: true }).count()).toBe(1)
+    expect(await page.getByRole('dialog', { name: 'Select folder', exact: true }).count()).toBe(1)
     await picker.getByRole('button', { name: 'Edit path', exact: true }).click()
     await picker.getByRole('textbox', { name: 'Edit path', exact: true }).fill(join(scaffold.workspaceCwd, 'keyboard-project'))
     await page.keyboard.press('Enter')
@@ -142,10 +143,10 @@ describe.skipIf(mode === 'record')('web e2e: workspace shortcuts', () => {
     await expect.poll(() => scaffold.ctx.workspaceRegistry.resolveByPath(join(scaffold.workspaceCwd, 'keyboard-project'))).toBeDefined()
     const workspace = (await scaffold.ctx.workspaceRegistry.resolveByPath(join(scaffold.workspaceCwd, 'keyboard-project')))!
 
-    const workspaceLabel = basename(workspace.path)
+    const workspaceLabel = basename(workspaceMainDirectory(scaffold, workspace))
     const workspaceRow = page.locator('[role="treeitem"][aria-expanded]')
       .filter({ has: page.getByText(workspaceLabel, { exact: true }) })
-    const details = page.getByRole('button', { name: `Copy: ${workspace.path}`, exact: true })
+    const details = page.getByRole('button', { name: `Copy: ${workspaceMainDirectory(scaffold, workspace)}`, exact: true })
     await workspaceRow.getByText(workspaceLabel, { exact: true }).hover()
     await details.waitFor()
     await workspaceRow.getByRole('button', { name: `New session in ${workspaceLabel}`, exact: true }).hover()
@@ -175,25 +176,29 @@ describe.skipIf(mode === 'record')('web e2e: workspace shortcuts', () => {
 
     await bind('Open locally')
     await page.keyboard.press('Meta+Shift+Comma')
-    await expect.poll(() => launched).toEqual([{ app: 'vscode', path: workspace.path }])
+    await expect.poll(() => launched).toEqual([{ app: 'vscode', path: workspaceMainDirectory(scaffold, workspace) }])
 
     await page.keyboard.press('Meta+Alt+P')
     const files = page.locator('[data-files-page]')
     await files.locator('[data-files-row="empty"]').waitFor()
     // The directory opener sits in the files page's header, above the tree.
     const opener = files.locator('[data-open-target="directory"]')
+    const tools = files.locator('[data-files-reload], [data-files-search-toggle], [data-open-target="directory"] button')
+    expect((await tools.evaluateAll(elements => elements.map(element => element.hasAttribute('data-files-reload')
+      ? 'reload' : element.hasAttribute('data-files-search-toggle') ? 'search' : 'open'))).slice(0, 3))
+      .toEqual(['reload', 'search', 'open'])
     await opener.getByRole('button', { name: 'Open in VS Code', exact: true }).click()
     await expect.poll(() => launched).toEqual([
-      { app: 'vscode', path: workspace.path }, { app: 'vscode', path: workspace.path },
+      { app: 'vscode', path: workspaceMainDirectory(scaffold, workspace) }, { app: 'vscode', path: workspaceMainDirectory(scaffold, workspace) },
     ])
     await opener.getByRole('button', { name: 'More ways to open', exact: true }).click()
     await page.getByRole('menuitem', { name: 'Finder', exact: true }).click()
-    await expect.poll(() => launched.at(-1)).toEqual({ app: 'finder', path: workspace.path })
+    await expect.poll(() => launched.at(-1)).toEqual({ app: 'finder', path: workspaceMainDirectory(scaffold, workspace) })
     await opener.getByRole('button', { name: 'Open in Finder', exact: true }).waitFor()
     await page.keyboard.press('Meta+Shift+Comma')
     await expect.poll(() => launched).toEqual([
-      { app: 'vscode', path: workspace.path }, { app: 'vscode', path: workspace.path },
-      { app: 'finder', path: workspace.path }, { app: 'finder', path: workspace.path },
+      { app: 'vscode', path: workspaceMainDirectory(scaffold, workspace) }, { app: 'vscode', path: workspaceMainDirectory(scaffold, workspace) },
+      { app: 'finder', path: workspaceMainDirectory(scaffold, workspace) }, { app: 'finder', path: workspaceMainDirectory(scaffold, workspace) },
     ])
     await expect.poll(() => opener.getAttribute('data-state')).toBe('idle')
     await compareOrRefreshGolden(join(root, 'files-open.expected.md'),
@@ -281,7 +286,7 @@ it.skipIf(mode === 'record').each([
   const scaffold = await launchWebScaffold({ developerTools: false })
   let browser: Browser | undefined
   try {
-    await seedSession(scaffold, await readFile(seed, 'utf8'), SessionId('shortcut-defaults-source'))
+    await seedSession(scaffold, await readFile(seed, 'utf8'), brandString<SessionId>('shortcut-defaults-source'))
     browser = await chromium.launch()
     const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 1000 } })
     await context.addInitScript((value) => { Object.defineProperty(navigator, 'platform', { value }) }, platform)

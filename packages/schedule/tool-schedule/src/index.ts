@@ -16,15 +16,22 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import type {} from '@deepseek-ai/dsh-workspace'
 import type { GenericCallView, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import {
-  DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, MAX_TITLE_LENGTH, MIN_EVERY_INTERVAL_SECONDS, ScheduleId, ScheduleInputError,
+  DEFAULT_LIST_LIMIT,
+  MAX_LIST_LIMIT,
+  MAX_TITLE_LENGTH,
+  MIN_EVERY_INTERVAL_SECONDS,
+  ScheduleInputError,
   formatScheduleLocalTime,
 } from '@deepseek-ai/dsh-schedule'
+import type { ScheduleId } from '@deepseek-ai/dsh-schedule/client'
 import type {
   InternalScheduleError, ScheduleEditRequest, ScheduleTargetRequest, ScheduleToolError,
   ScheduleCatalogEntry, ScheduleDeliveryReceipt, ScheduleRecord, SubagentSessionError,
 } from '@deepseek-ai/dsh-schedule'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 /** Plugin name registered with the Loader. */
 export const name = 'tool-schedule'
@@ -38,6 +45,7 @@ const SESSION_CREATE_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
+    workspaceId: { type: 'string' },
     cwd: { type: 'string' },
     agentPreset: { type: 'string' },
   },
@@ -290,7 +298,8 @@ function internalError(): InternalScheduleError {
  * Run one Schedule operation for the root Agent that dispatched the call.
  *
  * A delegated subagent cannot use scheduled tasks, so every tool refuses it here even when its preset exposes the
- * tool. An input error keeps its code when the tool declares that code; every other failure becomes `internal_error`.
+ * tool. An input error keeps its code when the tool declares that code; every other operation failure becomes
+ * `internal_error`. An invalid runtime delegation depth is a caller defect and throws its `SubagentError`.
  * @param exec - Run context of the call.
  * @param codes - Error codes of the tool.
  * @param operation - Service call for the calling Agent.
@@ -320,19 +329,22 @@ async function runForCaller<T, const C extends ScheduleToolError['code']>(
 /**
  * Resolve one model target choice to a delivery destination.
  *
- * A created Session uses the caller's working directory and current composed preset; a preset selection in an
- * empty Session changes that composition without rewriting the Session header.
+ * A created Session uses the caller's project, or the caller's starting directory when the caller belongs to no
+ * project, and the current composed preset; a preset selection in an empty Session changes that composition
+ * without rewriting the Session header.
  * @param agent - Calling root Agent.
  * @param target - Model target choice.
  * @returns Destination request for the Schedule service.
  */
 function targetFor(agent: Agent, target: typeof TARGET_CHOICES[number]): ScheduleTargetRequest {
   if (target === 'this_session') return { kind: 'session', sessionId: agent.session.id }
-  const cwd = agent.session.header.cwd
+  const workspaceId = agent.ctx.get('workspaceRegistry')?.resolveBySession(agent.session.id)?.id
+  const cwd = workspaceId === undefined ? agent.session.header.cwd : undefined
   const agentPreset = agent.ctx.get('agentPresets')?.composedPreset(agent.ctx)
   return {
     kind: target,
     create: {
+      ...(workspaceId === undefined ? {} : { workspaceId }),
       ...(cwd === undefined ? {} : { cwd }),
       ...(agentPreset === undefined ? {} : { agentPreset }),
     },
@@ -356,20 +368,16 @@ export function apply(ctx: Context): void {
  * @param ctx - Scope whose `schedule` service the tools act through.
  */
 function registerScheduleTools(ctx: Context): void {
-  ctx.systemPrompt.section({
-    name: 'tool:schedule',
-    order: ctx.systemPrompt.getSectionOrder('TOOL_SCHEDULE'),
-    text: ({ scope }) => ctx.tools.get('schedule_create', scope) !== undefined
-      || ctx.tools.get('schedule_edit', scope) !== undefined
-      ? MANAGEMENT_AUTHORIZATION
-      : '',
-  })
+  // The create and edit tools share one section that renders while either is available.
+  const guidance = { section: 'tool:schedule', order: 'TOOL_SCHEDULE', text: MANAGEMENT_AUTHORIZATION } as const
 
   // Plugin configuration is fixed for the life of the Host service, so the description is read once.
   const targetDescription = targetHelp(ctx.schedule.deliveryLimits().newSessionIntervalSeconds)
 
   ctx.tools.register(defineTool({
     name: 'schedule_create',
+    host: 'independent',
+    guidance,
     description: CREATE_DESCRIPTION,
     parameters: {
       title: {
@@ -392,6 +400,7 @@ function registerScheduleTools(ctx: Context): void {
 
   ctx.tools.register(defineTool({
     name: 'schedule_list',
+    host: 'independent',
     description: LIST_DESCRIPTION,
     parameters: {
       active: {
@@ -402,6 +411,8 @@ function registerScheduleTools(ctx: Context): void {
       offset: { type: 'integer', description: 'Number of tasks to skip; defaults to 0.' },
     },
     output: { schema: LIST_OUTPUT_SCHEMA, render: renderValue },
+    // Host task reads activate no target Session.
+    isConcurrencySafe: () => true,
     execute({ active, limit, offset }, exec) {
       // The open parameter root admits unknown keys; only the declared page fields select the Host-wide list.
       return runForCaller(exec, LIST_ERRORS, () => ctx.schedule.list({
@@ -415,13 +426,16 @@ function registerScheduleTools(ctx: Context): void {
 
   ctx.tools.register(defineTool({
     name: 'schedule_view',
+    host: 'independent',
     description: VIEW_DESCRIPTION,
     parameters: {
       id: { type: 'string', required: true, description: 'Task id.' },
     },
     output: { schema: VIEW_OUTPUT_SCHEMA, render: renderValue },
+    // Host task reads activate no target Session.
+    isConcurrencySafe: () => true,
     execute(args, exec) {
-      return runForCaller(exec, CALLER_ERRORS, () => ctx.schedule.view({ id: ScheduleId(args.id) })
+      return runForCaller(exec, CALLER_ERRORS, () => ctx.schedule.view({ id: brandString<ScheduleId>(args.id) })
         .then(result => 'kind' in result ? modelTask(result) : result))
     },
     presentCall: args => present('View scheduled task', 'read', args.id),
@@ -429,6 +443,8 @@ function registerScheduleTools(ctx: Context): void {
 
   ctx.tools.register(defineTool({
     name: 'schedule_edit',
+    host: 'independent',
+    guidance,
     description: EDIT_DESCRIPTION,
     parameters: {
       id: { type: 'string', required: true, description: 'Task id.' },
@@ -455,7 +471,7 @@ function registerScheduleTools(ctx: Context): void {
     output: { schema: EDIT_OUTPUT_SCHEMA, render: renderValue },
     execute(args, exec) {
       return runForCaller(exec, EDIT_ERRORS, (agent) => {
-        const id = ScheduleId(args.id)
+        const id = brandString<ScheduleId>(args.id)
         const expected = args.expectedUpdatedAt === undefined ? {} : { expectedUpdatedAt: args.expectedUpdatedAt }
         let request: ScheduleEditRequest
         if (args.action === 'delete') {

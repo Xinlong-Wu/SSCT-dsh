@@ -1,20 +1,32 @@
 /** Workspace command implementation and stable Remote failure mapping. */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { EnvironmentId, WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type { Workspace } from '@deepseek-ai/dsh-workspace'
 import {
+  EnvironmentResourcesInvalidError,
+  EnvironmentUnknownError,
   WorkspaceActiveSessionError,
+  WorkspaceActiveSessionsError,
   WorkspaceArchivedSessionPinError,
-  WorkspaceId,
   WorkspaceMoveInvalidError,
   WorkspaceOrderInvalidError,
   WorkspaceUnknownSessionError,
 } from '@deepseek-ai/dsh-workspace'
+import { errorMessage } from '@deepseek-ai/dsh-error'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
-import { workspaceView } from './feed.ts'
+import { environmentView, workspaceView } from './feed.ts'
 import type {
+  EnvironmentResourcesCheckRequest,
+  EnvironmentResourcesCheckValue,
+  EnvironmentUpdateRequest,
+  EnvironmentValue,
   WorkspaceArchiveSessionRequest,
   WorkspaceArchiveValue,
+  WorkspaceArchiveAllSessionsRequest,
+  WorkspaceArchiveAllSessionsValue,
   WorkspaceCreateRequest,
   WorkspaceCreateValue,
   WorkspaceDeleteRequest,
@@ -47,10 +59,10 @@ export class WorkspaceCommands {
       try {
         const existing = await this.ctx.workspaceRegistry.resolveByPath(request.path)
         if (existing !== undefined) {
-          return { workspace: workspaceView(existing), created: false }
+          return { workspace: workspaceView(existing, this.ctx.workspaceRegistry.environments), created: false }
         }
         const workspace = await this.ctx.workspaceRegistry.create(request.path)
-        return { workspace: workspaceView(workspace), created: true }
+        return { workspace: workspaceView(workspace, this.ctx.workspaceRegistry.environments), created: true }
       } catch (error) {
         if (remoteErrorOf(error) !== undefined) throw error
         throw new RemoteError(
@@ -64,7 +76,7 @@ export class WorkspaceCommands {
   }
 
   /**
-   * Rename one Workspace after serializing title ownership checks.
+   * Rename one Workspace. Other Workspaces may hold the same title; a Workspace is identified by its id.
    * @param request - Workspace identity and proposed title.
    * @returns the updated Workspace projection.
    */
@@ -75,19 +87,54 @@ export class WorkspaceCommands {
     }
     return this.enqueue(async () => {
       const workspace = this.requireWorkspace(request.workspaceId)
-      if (title !== workspace.title) {
-        if (this.ctx.workspaceRegistry.list().some(candidate =>
-          candidate.id !== workspace.id && candidate.title === title)) {
-          throw new RemoteError(
-            'workspace/name-conflict',
-            `Workspace name '${title}' is already in use`,
-            { name: title },
-          )
-        }
-        await workspace.setTitle(title)
-      }
-      return { workspace: workspaceView(workspace) }
+      if (title !== workspace.title) await workspace.setTitle(title)
+      return { workspace: workspaceView(workspace, this.ctx.workspaceRegistry.environments) }
     })
+  }
+
+  /**
+   * Ask the registry which of the given resources are unavailable on this Host now. Reads the filesystem
+   * alone; no record changes.
+   * @param request - resources to check.
+   * @returns the unavailable ones, in the given order.
+   */
+  async checkResources(request: EnvironmentResourcesCheckRequest): Promise<EnvironmentResourcesCheckValue> {
+    return { unavailable: await this.ctx.workspaceRegistry.environments.unavailable(request.resources) }
+  }
+
+  /**
+   * Replace the resources of one saved environment with a complete list. No
+   * Session changes: one that follows the environment takes the new
+   * directories when its next turn starts.
+   * @param request - environment identity and the complete new resource list.
+   * @returns the stored environment after the change.
+   */
+  async updateEnvironment(request: EnvironmentUpdateRequest): Promise<EnvironmentValue> {
+    try {
+      const environment = await this.ctx.workspaceRegistry.environments.setResources(
+        brandString<EnvironmentId>(request.environmentId),
+        request.resources,
+      )
+      return { environment: environmentView(environment) }
+    } catch (error) {
+      if (error instanceof EnvironmentUnknownError) {
+        throw new RemoteError(
+          'workspace/environment-not-found',
+          `environment "${error.environmentId}" not found`,
+          { environmentId: error.environmentId },
+          { cause: error },
+        )
+      }
+      if (error instanceof EnvironmentResourcesInvalidError) {
+        throw new RemoteError(
+          'workspace/environment-resources-invalid',
+          error.message,
+          { resources: request.resources },
+          { cause: error },
+        )
+      }
+      throw error
+    }
   }
 
   /**
@@ -97,7 +144,7 @@ export class WorkspaceCommands {
    */
   delete(request: WorkspaceDeleteRequest): Promise<WorkspaceDeleteValue> {
     return this.enqueue(async () => {
-      if (!await this.ctx.workspaceRegistry.delete(WorkspaceId(request.workspaceId))) {
+      if (!await this.ctx.workspaceRegistry.delete(brandString<WorkspaceId>(request.workspaceId))) {
         throw workspaceNotFound(request.workspaceId)
       }
       return { deleted: true }
@@ -112,10 +159,10 @@ export class WorkspaceCommands {
   async insertBefore(request: WorkspaceInsertBeforeRequest): Promise<WorkspaceOrderValue> {
     try {
       const workspaceIds = await this.ctx.workspaceRegistry.insertBefore(
-        WorkspaceId(request.workspaceId),
+        brandString<WorkspaceId>(request.workspaceId),
         request.beforeWorkspaceId === undefined
           ? undefined
-          : WorkspaceId(request.beforeWorkspaceId),
+          : brandString<WorkspaceId>(request.beforeWorkspaceId),
       )
       return { workspaceIds: [...workspaceIds] }
     } catch (error) {
@@ -148,7 +195,7 @@ export class WorkspaceCommands {
         { cause: error },
       )
     }
-    return { workspace: workspaceView(workspace) }
+    return { workspace: workspaceView(workspace, this.ctx.workspaceRegistry.environments) }
   }
 
   /**
@@ -180,6 +227,37 @@ export class WorkspaceCommands {
       throw error
     }
     return { archivedSessionIds: [...this.ctx.workspaceRegistry.archivedSessionIds] }
+  }
+
+  /**
+   * Archive every unarchived Session one Workspace accounts. When any of them
+   * has running work the call is refused as `workspace/sessions-active`
+   * without a write, naming every active Session.
+   * @param request - Workspace identity.
+   * @returns the complete resulting archive set and the Sessions this call archived.
+   */
+  async archiveAllSessions(
+    request: WorkspaceArchiveAllSessionsRequest,
+  ): Promise<WorkspaceArchiveAllSessionsValue> {
+    let archived: readonly SessionId[] | undefined
+    try {
+      archived = await this.ctx.workspaceRegistry.archiveAllSessions(
+        brandString<WorkspaceId>(request.workspaceId),
+      )
+    } catch (error) {
+      if (!(error instanceof WorkspaceActiveSessionsError)) throw error
+      throw new RemoteError(
+        'workspace/sessions-active',
+        error.message,
+        { workspaceId: request.workspaceId, sessions: error.sessions },
+        { cause: error },
+      )
+    }
+    if (archived === undefined) throw workspaceNotFound(request.workspaceId)
+    return {
+      archivedSessionIds: [...this.ctx.workspaceRegistry.archivedSessionIds],
+      newlyArchivedSessionIds: [...archived],
+    }
   }
 
   /**
@@ -227,7 +305,7 @@ export class WorkspaceCommands {
   }
 
   private requireWorkspace(workspaceId: WorkspaceId): Workspace {
-    const workspace = this.ctx.workspaceRegistry.get(WorkspaceId(workspaceId))
+    const workspace = this.ctx.workspaceRegistry.get(brandString<WorkspaceId>(workspaceId))
     if (workspace === undefined) throw workspaceNotFound(workspaceId)
     return workspace
   }
@@ -245,8 +323,4 @@ function workspaceNotFound(workspaceId: WorkspaceId): RemoteError<'workspace/not
     `Workspace "${workspaceId}" not found`,
     { workspaceId },
   )
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }

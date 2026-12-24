@@ -1,12 +1,7 @@
-/**
- * The forge section of a Session row's hover card: the worktree branch while
- * the Session works in the worktree the panel created for it, and its change
- * requests, most urgent first.
- */
+/** The forge section of a Session row's hover card: the Session's change requests, most urgent first. */
 
 import type { ReactNode } from 'react'
-import { IconBranchOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 // Type-only: pulls the ui-workspace SlotMap merge (the Session row seats).
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import { ChangeRequestGlyph } from './glyphs.tsx'
@@ -26,25 +21,15 @@ export type SessionHoverForgeProps =
 /**
  * Render the forge section of a Session's hover card.
  * @param props - the row's Session, the shared hooks, and copy.
- * @returns the section, or null for a Session without a worktree or change requests.
+ * @returns the section, or null for a Session without a visible change request.
  */
 export function SessionHoverForge({ sessionId, useSessions, useStates, t }: SessionHoverForgeProps): ReactNode {
   const facts = useSessionForgeFacts(useSessions, useStates, sessionId)
-  if (facts.worktree === null && facts.changeRequests.length === 0) return null
+  if (facts.changeRequests.length === 0) return null
   const shown = facts.changeRequests.slice(0, HOVER_CHANGE_REQUEST_LIMIT)
   const omitted = facts.changeRequests.length - shown.length
-  const worktree = facts.worktree
   return (
     <div className={css.hover} data-forge-session-hover="">
-      {worktree !== null && (
-        <div className={css.hoverItem}>
-          <span className={css.hoverIcon} aria-hidden="true"><IconBranchOutlineRegular size={12} /></span>
-          <span className={css.hoverBody}>
-            <span className={css.hoverBranch}>{worktree.branch}</span>
-            <span className={css.hoverNote}>{t('checkout.worktreeFrom', { base: worktree.from ?? worktree.baseCommit.slice(0, 7) })}</span>
-          </span>
-        </div>
-      )}
       {shown.map((entry) => {
         const checks = rowChecks(entry)
         return (

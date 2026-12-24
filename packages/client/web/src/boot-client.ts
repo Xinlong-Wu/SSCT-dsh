@@ -13,14 +13,8 @@ import { STATE_LABELS } from './loader-status.ts'
 export type EntryStateLabel = (typeof STATE_LABELS)[keyof typeof STATE_LABELS] | 'loading' | 'failed'
 
 /**
- * Entry names whose presence defines a usable Web client.
- *
- * The list is global rather than page or profile metadata. A name absent from
- * the boot manifest does not affect startup; a listed entry that is present
- * must activate. The list covers the module system, Session control, the
- * renderer and application frame, and the Session view with its sidebar. It is
- * the minimum fatal set: an entry that a listed entry waits on leaves it
- * inactive, so that entry's failure also rejects startup.
+ * A listed entry must activate if present in the manifest. Missing entries are allowed, but an
+ * unsatisfied dependency of a present entry can block startup.
  */
 const requiredClientEntryNames = new Set<string>([
   '@deepseek-ai/dsh-client-modules',
@@ -28,6 +22,7 @@ const requiredClientEntryNames = new Set<string>([
   '@deepseek-ai/dsh-client-ui-renderer',
   '@deepseek-ai/dsh-client-ui-layout',
   '@deepseek-ai/dsh-client-ui-session',
+  '@deepseek-ai/dsh-client-ui-session-status',
   '@deepseek-ai/dsh-client-ui-chat',
   '@deepseek-ai/dsh-client-ui-sidebar',
 ])

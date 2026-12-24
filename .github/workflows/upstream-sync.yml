@@ -41,6 +41,7 @@ permissions:
   contents: read
 
 env:
+  DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: ${{ vars.DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER }}
   UPSTREAM_REPO: deepseek-ai/deepseek-harness
 
 jobs:

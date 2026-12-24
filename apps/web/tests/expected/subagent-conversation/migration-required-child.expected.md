@@ -1,13 +1,17 @@
 # Before opening the child
 
-- tree "Subagent sessions":
-  - treeitem "historical researcher migration-catalog-child · Migration required · not running" [level=1]:
-    - text: historical researcher migration-catalog-child Migration required
+- list:
+  - listitem:
+    - button "not running · continuable historical researcher":
+      - img "not running · continuable"
+      - text: historical researcher
     - button "Open historical researcher in sidebar"
 
 # After opening the child
 
-- tree "Subagent sessions":
-  - treeitem "historical editor migration-catalog-grandchild · Migration required · not running" [level=1]:
-    - text: historical editor migration-catalog-grandchild Migration required
+- list:
+  - listitem:
+    - button "not running · continuable historical editor":
+      - img "not running · continuable"
+      - text: historical editor
     - button "Open historical editor in sidebar"

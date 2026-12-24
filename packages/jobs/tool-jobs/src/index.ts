@@ -1,12 +1,7 @@
 /**
- * Model-facing `job_output`, `job_list`, and `job_kill` tools over
- * `ctx.jobs`. Loading the plugin attaches the controller required by
- * producers. It also delivers completions the model has not already
- * collected to the owning agent: injected into a busy owner's next step, or
- * opening a turn on an idle one under the default `wakeup` delivery, unbounded
- * unless `maxConsecutiveWakes` caps it per owner. A notice carries the job's
- * output and result when it fits `inlineOutputBytes`, and `job_output`
- * withdraws a notice still pending.
+ * Registers job controls and delivers uncollected completions to the owning agent. Reading output
+ * withdraws a pending notice. Only wake idle owners within their configured wake limit.
+ * @see [Completion notices](../README.md#completion-notices)
  * @module @deepseek-ai/dsh-tool-jobs
  */
 
@@ -15,14 +10,15 @@ import z from '@deepseek-ai/schemastery'
 import { boundContextSummary, createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed, MessageId } from '@deepseek-ai/dsh-llm'
 import { TextRetainer } from '@deepseek-ai/dsh-output-retention'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { GenericCallView, ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools'
-import { JobId } from '@deepseek-ai/dsh-jobs'
+import type { JobId } from '@deepseek-ai/dsh-jobs'
 import type { JobEvent, JobView, JobRead } from '@deepseek-ai/dsh-jobs'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent'
 import { publicJob, renderModelDelta, statusLine } from './render.ts'
 import type { PublicJobSnapshot } from './render.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'tool-jobs': { kind: 'tool-jobs' } & ContextFormed
@@ -208,9 +204,9 @@ function visibleOutputLimit(ctx: Context, exec: ToolExecution): number | undefin
 /** Validate the non-empty constraint that ParameterSchemaSpec cannot express. */
 function validateJobId(value: string): JobId {
   if (value.length === 0) {
-    throw new Error(`invalid job_id: expected a non-empty string, got ${JSON.stringify(value)}`)
+    throw new ToolArgsError([`invalid job_id: expected a non-empty string, got ${JSON.stringify(value)}`])
   }
-  return JobId(value)
+  return brandString<JobId>(value)
 }
 
 /** Pending presentation shared by the three generic job controls. */
@@ -317,6 +313,7 @@ export function apply(ctx: Context, config: Config): void {
     name: 'tool:jobs',
     order: ctx.systemPrompt.getSectionOrder('TOOL_JOBS'),
     text: 'Track every background job id you start. You are notified in-session when a job finishes — do not busy-poll or sleep on one; keep working on independent steps and do not duplicate a running job\'s work. Before giving a final answer, collect every still-relevant job with job_output (set wait: true only when you are genuinely blocked on it), and job_kill jobs that stopped mattering.',
+    retirement: 'The background-job tools are no longer available. Their guidance no longer applies.',
   })
 
   // Live jobs whose kill the model itself requested through `job_kill`: that
@@ -352,17 +349,9 @@ export function apply(ctx: Context, config: Config): void {
     }
   }
 
-  // A busy owner is injected: the notice waits in its next-step inbox, which
-  // the turn cannot close over, so jobs settling together cost one step. An
-  // idle owner is woken instead, because an undelivered notice is a completion
-  // the model never learns about. Either way, disposal before delivery
-  // discards it with the owner, and a teardown settlement has no reader left.
-  // A settlement this plugin's own released wait is about to collect is
-  // skipped too, so the model receives it once, in that tool result.
-  //
-  // The registry routes each settlement to the scope this plugin was mounted
-  // under, so a mount under one preset never sees another preset's agents;
-  // this listener owns delivery, not the choice of whom to deliver to.
+  // A busy owner receives completion in the next step. An idle owner may need a wake. Discard notices
+  // during teardown and skip settlements already collected by this plugin's wait so the model sees
+  // each result once.
   /**
    * Deliver one settlement that no caller already collected.
    * @param event - the settlement to announce.
@@ -431,6 +420,7 @@ export function apply(ctx: Context, config: Config): void {
 
   ctx.tools.register(defineTool({
     name: 'job_output',
+    host: 'independent',
     description: 'Read a background job: output since the previous read for stream jobs, or the result of a finished final-output job.',
     // A timed-out wait returns job state rather than a TOOL_TIMEOUT error, so
     // this tool owns its deadline instead of using ToolDefinition.timeoutMs.
@@ -457,6 +447,9 @@ export function apply(ctx: Context, config: Config): void {
     },
     async execute(args, exec) {
       const id = validateJobId(args.job_id)
+      if (args.timeout_ms !== undefined && (!Number.isFinite(args.timeout_ms) || args.timeout_ms <= 0)) {
+        throw new ToolArgsError([`invalid timeout_ms: expected a positive number of milliseconds, got ${JSON.stringify(args.timeout_ms)}`])
+      }
       const jobs = ctx.jobs
       const agent = exec.agent
       // A wait this execution ends on next-step input claims the read that
@@ -470,14 +463,8 @@ export function apply(ctx: Context, config: Config): void {
       try {
         if (args.wait === true) {
           const input = new AbortController()
-          // FIXME: this treats an inbox insertion whose source is `user` as a
-          // user steer, but the source only says who authored the message: hooks,
-          // subagents, and future hosts also deliver current-step input, and a
-          // plugin may label its own context as `user`. The decision to stop
-          // waiting belongs to the operation that delivered the input, not to
-          // this consumer; a shared steer signal (a broadcast or AbortSignal
-          // raised by the user-input entry points) should let waiters subscribe
-          // and decide locally instead. Tracked in #5965.
+          // FIXME: A user source identifies authorship, not steering intent. Waiters need an explicit
+          // signal from the operation that delivered the input. Tracked in #5965.
           const checkInput = (): void => {
             // Only a user-authored message releases the wait. Other current-step
             // inputs — completion notices and injected context — stay queued for
@@ -509,7 +496,11 @@ export function apply(ctx: Context, config: Config): void {
             // An input released this wait, so the read below carries the
             // current state; a cancellation leaves no consumer for that read,
             // and the claim's release delivers the settlement it withheld.
-            if (exec.signal.aborted) throw new Error('wait aborted')
+            if (exec.signal.aborted) {
+              const aborted = new Error('wait aborted')
+              aborted.name = 'AbortError'
+              throw aborted
+            }
           } finally {
             unsubscribe()
           }
@@ -539,8 +530,11 @@ export function apply(ctx: Context, config: Config): void {
 
   ctx.tools.register(defineTool({
     name: 'job_list',
+    host: 'independent',
     description: 'List your background jobs (running and finished) with their ids, kinds, and statuses.',
     parameters: {},
+    // Listing reads a status snapshot and consumes no output cursor or completion notice.
+    isConcurrencySafe: () => true,
     output: {
       schema: { type: 'array', items: PUBLIC_JOB_SCHEMA },
       render: (_args, jobs) => [{
@@ -551,7 +545,7 @@ export function apply(ctx: Context, config: Config): void {
       }],
     },
     execute(_args, exec) {
-      const jobs = ctx.jobs.list(exec.agent?.id)
+      const jobs = ctx.jobs.list(exec.agent?.id).filter(job => !job.attached)
       return Promise.resolve(jobs.map(publicJob))
     },
     presentCall: () => presentJobCall('List background jobs', 'read'),
@@ -559,6 +553,7 @@ export function apply(ctx: Context, config: Config): void {
 
   ctx.tools.register(defineTool({
     name: 'job_kill',
+    host: 'independent',
     description: 'Request cancellation of a running background job.',
     parameters: {
       job_id: { type: 'string', required: true, description: 'Job id returned by the tool that started the background work.' },

@@ -23,7 +23,7 @@ export const en = {
   unsupported: 'Image preview requires the complete file contents.',
 } satisfies Record<ImagePreviewKey, string>
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** Image preview selection, accessible name, and status text. */
     sidebarImage: ImagePreviewKey
@@ -74,10 +74,10 @@ export const de = {
 export const ru = {
   ...zoomRu,
   title: 'Изображение',
-  preview: 'Предварительный просмотр изображения: {name}',
-  loading: 'Оформление документа...',
-  failed: 'Это изображение не может быть отображено.',
-  unsupported: 'Для предварительного просмотра изображения требуется полное содержимое файла.',
+  preview: 'Предпросмотр изображения: {name}',
+  loading: 'Отрисовка документа…',
+  failed: 'Не удалось отобразить это изображение.',
+  unsupported: 'Для предпросмотра изображения требуется полное содержимое файла.',
 } satisfies Record<keyof typeof en, string>
 
 /** Portuguese dictionary, checked against the English keys. */

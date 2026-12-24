@@ -6,16 +6,24 @@ import type { Context } from '@deepseek-ai/cordis'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import {
-  ScheduleId, createAfterScheduleRecord, createAtScheduleRecord, createEveryScheduleRecord,
-  createDailyScheduleRecord, createWeeklyScheduleRecord, createCronScheduleRecord, createRRuleScheduleRecord,
+  createAfterScheduleRecord,
+  createAtScheduleRecord,
+  createEveryScheduleRecord,
+  createDailyScheduleRecord,
+  createWeeklyScheduleRecord,
+  createCronScheduleRecord,
+  createRRuleScheduleRecord,
 } from '../src/domain.ts'
+import type { ScheduleId } from '../src/types.ts'
 import { agentFor, harness, storedUnit } from './harness.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 const roots: string[] = []
 const contexts: Context[] = []
 const NOW = Date.parse('2026-09-16T00:00:00.000Z')
-const id = ScheduleId('retained')
+const id = brandString<ScheduleId>('retained')
 const cron = createCronScheduleRecord(id, 'Audit', { expression: '0 9 1 * 1', time_zone: 'UTC' }, NOW, 'Audit')
 
 beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(NOW) })
@@ -52,7 +60,7 @@ it.each([
   const edited = await first.service.edit({ id, action: 'update', patch: { title: record.title }, expectedUpdatedAt: null })
   expect(edited).toMatchObject(record)
   const document = storedUnit(await readFile(saved.file, 'utf8'))
-  expect(document.unit).toEqual({ name: 'schedule', version: 2 })
+  expect(document.unit).toEqual({ name: 'schedule', version: 3 })
   expect(document.global).toBeNull()
   const row = document.tables.tasks[id]!
   expect(row.record).toEqual(record)
@@ -89,7 +97,7 @@ it('reserves one stable default destination across reads, restart, creation, and
   const second = await saved.open()
   expect(await second.service.view({ id })).toEqual(before)
   expect(await readFile(saved.file, 'utf8')).toBe(saved.bytes)
-  const agent = agentFor(second.ctx, reserved)
+  const agent = await agentFor(second.ctx, reserved)
   second.resolve.mockResolvedValueOnce({ error: new RemoteError('session/not-found', 'missing Session', { sessionId: reserved }) }).mockResolvedValue({ agent })
   expect(await second.service.run({ id })).toMatchObject({ target: { kind: 'session', sessionId: reserved } })
   expect(second.createSession).toHaveBeenCalledTimes(1)
@@ -116,7 +124,7 @@ it('retains the original destinations and unavailable-history flag before retarg
 it('delivers an existing Cron rule normally with Vixie day-of-month/day-of-week OR semantics', async () => {
   const saved = await store({ record: { ...cron, scheduledAt: '2026-10-01T09:00:00.000Z' }, sessionId: 'original' })
   const test = await saved.open()
-  const agent = agentFor(test.ctx, 'original')
+  const agent = await agentFor(test.ctx, 'original')
   test.resolve.mockResolvedValue({ agent })
   await vi.advanceTimersByTimeAsync(Date.parse('2026-10-01T09:00:00Z') - NOW)
   expect(agent.followup).toHaveBeenCalledTimes(1)
@@ -124,7 +132,7 @@ it('delivers an existing Cron rule normally with Vixie day-of-month/day-of-week 
     expect(await test.service.view({ id })).toMatchObject({ kind: 'cron', expression: cron.expression, timeZone: 'UTC', scheduledAt: '2026-10-05T09:00:00.000Z' })
   })
   const document = storedUnit(await readFile(saved.file, 'utf8'))
-  expect(document.unit).toEqual({ name: 'schedule', version: 2 })
+  expect(document.unit).toEqual({ name: 'schedule', version: 3 })
   expect(document.tables.tasks[id]).not.toHaveProperty('sessionId')
   expect(document.tables.tasks[id]?.record.kind).toBe('cron')
 })
@@ -142,7 +150,7 @@ it('keeps v1 bytes after an invalid timing replacement and upgrades on a valid S
   }
   await test.service.edit({ id, action: 'update', patch: { title: cron.title }, expectedUpdatedAt: null })
   const document = storedUnit(await readFile(saved.file, 'utf8'))
-  expect(document.unit).toEqual({ name: 'schedule', version: 2 })
+  expect(document.unit).toEqual({ name: 'schedule', version: 3 })
   expect(document.tables.tasks[id]?.record).toEqual(cron)
 })
 
@@ -155,8 +163,34 @@ it('recognizes inactive rows as ended and resumes Cron through its normal evalua
     .toMatchObject({ kind: 'cron', status: 'active', expression: cron.expression, scheduledAt: '2026-10-05T09:00:00.000Z' })
 })
 
-it.each([0, 3])('rejects an unsupported envelope version %s without modifying the old store', async (version) => {
+it.each([0, 4])('rejects an unsupported envelope version %s without modifying the old store', async (version) => {
   const saved = await store({ record: cron, sessionId: 'original' }, version)
+  await expect(saved.open()).rejects.toThrow()
+  expect(await readFile(saved.file, 'utf8')).toBe(saved.bytes)
+})
+
+it('reads a version 2 creation target that names a directory unchanged, and writes the destination an edit gives it by kind', async () => {
+  const saved = await store({ record: cron, target: { kind: 'new', create: { cwd: '/work', agentPreset: 'minimal' } } }, 2)
+  const test = await saved.open()
+  expect(await test.service.view({ id })).toMatchObject({ target: { kind: 'new', create: { cwd: '/work', agentPreset: 'minimal' } } })
+  // A Host without a Workspace registry upgrades nothing: the row stays as saved.
+  await vi.advanceTimersByTimeAsync(0)
+  expect(await readFile(saved.file, 'utf8')).toBe(saved.bytes)
+  test.ctx.provide('workspaceRegistry', {
+    get: (workspaceId: string) => ({ id: workspaceId }), findByMainDirectory: async () => [], archivedSessionIds: [],
+  })
+  await test.service.edit({ id, action: 'update', patch: { target: { kind: 'new', create: { workspaceId: brandString<WorkspaceId>('project') } } } })
+  const document = storedUnit(await readFile(saved.file, 'utf8'))
+  expect(document.unit).toEqual({ name: 'schedule', version: 3 })
+  expect(document.tables.tasks[id]?.target).toEqual({ kind: 'new', create: { destination: { kind: 'workspace', workspaceId: 'project' } } })
+})
+
+it.each([
+  ['a destination beside a directory written before version 3', { destination: { kind: 'workspace', workspaceId: 'project' }, cwd: '/work' }],
+  ['a destination of an unknown kind', { destination: { kind: 'host', id: 'build-box' } }],
+  ['a Workspace id outside a destination', { workspaceId: 'project' }],
+])('rejects a stored creation target that holds %s', async (_case, create) => {
+  const saved = await store({ record: cron, target: { kind: 'new', create } }, 3)
   await expect(saved.open()).rejects.toThrow()
   expect(await readFile(saved.file, 'utf8')).toBe(saved.bytes)
 })
@@ -188,12 +222,12 @@ it('normalizes the edited row while leaving another old row untouched in the sam
   expect(rows.untouched).toEqual(second)
   await test.ctx.fiber.dispose()
   const reopened = await saved.open()
-  expect(await reopened.service.view({ id: ScheduleId('untouched') })).toMatchObject({
+  expect(await reopened.service.view({ id: brandString<ScheduleId>('untouched') })).toMatchObject({
     ...second.record, target: { kind: 'session', sessionId: 'other' },
   })
-  await reopened.service.edit({ id: ScheduleId('untouched'), action: 'update', patch: { title: 'Now edited' } })
+  await reopened.service.edit({ id: brandString<ScheduleId>('untouched'), action: 'update', patch: { title: 'Now edited' } })
   const current = storedUnit(await readFile(saved.file, 'utf8'))
-  expect(current.unit).toEqual({ name: 'schedule', version: 2 })
+  expect(current.unit).toEqual({ name: 'schedule', version: 3 })
   expect(current.tables.tasks.untouched).not.toHaveProperty('sessionId')
   expect(current.tables.tasks.untouched?.target).toEqual({ kind: 'session', sessionId: 'other' })
 })

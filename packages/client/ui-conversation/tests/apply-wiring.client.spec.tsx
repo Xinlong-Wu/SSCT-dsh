@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { syncedConfig } from '@deepseek-ai/dsh-client-test-runtime'
 import { apply as applyMenus, inject as injectMenus } from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import { describe, expect, it, vi } from 'vitest'
 import {
@@ -7,7 +8,9 @@ import {
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { apply, inject, type ViewTab } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import {
+  apply, inject, type ConversationInjected, type ConversationShellInjected, type ViewTab,
+} from '@deepseek-ai/dsh-client-ui-conversation/client'
 
 usePinnedBrowserLanguages('zh-CN')
 
@@ -27,14 +30,14 @@ async function bench(options: { declareConversation?: boolean } = {}) {
   runtime.ctx.provide('locale', locale)
   runtime.slots.installLocale(locale)
   runtime.ctx.provide('shortcuts', { catalog: createSnapshotStore([]) })
-  await runtime.mount({ inject: [...injectMenus], apply: applyMenus })
+  await runtime.mount({ inject: [...injectMenus], apply: applyMenus }, syncedConfig({ resolutionTimeoutMs: 1000 }))
   if (options.declareConversation !== false) {
     await runtime.root.declare({
       'main': { kind: 'keyed', scope: 'root' },
-      'settings.general.item': { kind: 'list', scope: 'root' },
+      'settings.general.group.interaction.item': { kind: 'list', scope: 'root' },
     }, (_props: { renderSlot?: unknown }) => null)
   }
-  const feature = await runtime.mount({ inject: [...inject], apply })
+  const feature = await runtime.mount({ inject: [...inject], apply }, syncedConfig({ busyEnter: 'queue', maxConcurrentFileUploads: 2 }))
   if (options.declareConversation !== false) runtime.renderRoot()
   return { runtime, feature, developerTools }
 }
@@ -97,13 +100,14 @@ describe('target-neutral Conversation apply wiring', () => {
 
     await b.runtime.root.declare({
       'main': { kind: 'keyed', scope: 'root' },
-      'settings.general.item': { kind: 'list', scope: 'root' },
+      'settings.general.group.interaction.item': { kind: 'list', scope: 'root' },
     }, (_props: { renderSlot?: unknown }) => null)
     b.runtime.renderRoot()
     expect(b.runtime.slots.entries('main').map(row => row.options.key)).toEqual(['conversation'])
     expect(b.runtime.slots.entries('main.conversation')).toHaveLength(1)
-    expect(b.runtime.slots.spec('main.conversation'))
-      .toEqual({ kind: 'single', scope: 'session-maybe' })
+    const shell = b.runtime.slots.spec('main.conversation') as { inject: ConversationShellInjected }
+    expect(shell.inject.openWorkspace).toBeTypeOf('function')
+    expect(shell).toEqual({ kind: 'single', scope: 'session-maybe', inject: shell.inject })
     expect(b.runtime.factoryOf('conversation.content').slots)
       .toMatchObject({ views: { scope: 'session' } })
     expect(b.runtime.slots.entries('conversation.session')).toHaveLength(1)
@@ -132,7 +136,7 @@ describe('target-neutral Conversation apply wiring', () => {
     expect(header?.store).toBe(session?.store)
     expect(b.runtime.slots.spec('conversation.composer'))
       .toEqual({ kind: 'chain', scope: 'session' })
-    expect(b.runtime.slots.entries('settings.general.item').map(row => row.options.id))
+    expect(b.runtime.slots.entries('settings.general.group.interaction.item').map(row => row.options.id))
       .toEqual(['composer-enter'])
     await b.runtime.dispose()
   })
@@ -168,6 +172,41 @@ describe('target-neutral Conversation apply wiring', () => {
     await b.runtime.dispose()
   })
 
+  it('declares the workspace control\'s mark list and tells the control whether a mark is registered', async () => {
+    const b = await bench()
+    expect(b.runtime.slots.spec('conversation.hero.workspace.mark')).toEqual({ kind: 'list', scope: 'session', inline: true })
+    const injected = b.runtime.factoryOf('conversation.content').inject as (sessionId: SessionId | undefined) => Record<string, unknown>
+    const source = (sessionId: SessionId | undefined) => (injected(sessionId).hooks as ConversationInjected['hooks']).workspaceMark
+    // One source for every occurrence and Session: the hook the renderer binds is cached by source identity.
+    const marked = source(SID)
+    expect(source(undefined)).toBe(marked)
+    expect(marked.getSnapshot()).toBe(false)
+    const changes = vi.fn()
+    const unsubscribe = marked.subscribe(changes)
+
+    // A plugin's mark, registered from its own fiber as a feature package registers one.
+    const occupant = await b.runtime.mount({
+      inject: ['slots'],
+      apply: (ctx: typeof b.runtime.ctx) => {
+        ctx.slots.inject('conversation.hero.workspace.mark', () => ctx.slots.register({
+          name: 'conversation.hero.workspace.mark', id: 'probe',
+        }, () => null))
+      },
+    })
+    expect(marked.getSnapshot()).toBe(true)
+    expect(changes).toHaveBeenCalled()
+    expect(b.runtime.slots.entries('conversation.hero.workspace.mark').map(entry => entry.options.id)).toEqual(['probe'])
+
+    // Disposing the occupant's fiber withdraws its mark, and the control hears of it.
+    changes.mockClear()
+    await occupant.dispose()
+    expect(b.runtime.slots.entries('conversation.hero.workspace.mark')).toEqual([])
+    expect(marked.getSnapshot()).toBe(false)
+    expect(changes).toHaveBeenCalled()
+    unsubscribe()
+    await b.runtime.dispose()
+  })
+
   it('removes services, entries, and declarations with the plugin fiber', async () => {
     const b = await bench()
     await b.feature.dispose()
@@ -177,6 +216,7 @@ describe('target-neutral Conversation apply wiring', () => {
     expect(b.runtime.slots.entries('main.conversation')).toHaveLength(0)
     expect(b.runtime.slots.spec('main.conversation')).toBeUndefined()
     expect(b.runtime.slots.spec('conversation.view')).toBeUndefined()
+    expect(b.runtime.slots.spec('conversation.hero.workspace.mark')).toBeUndefined()
     await b.runtime.dispose()
   })
 })

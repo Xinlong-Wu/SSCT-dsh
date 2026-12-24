@@ -1,10 +1,10 @@
 /** The optional namespace and both UI contributions leave with the plugin. */
 import assert from 'node:assert/strict'
 import { Context, Service } from '@deepseek-ai/cordis'
-import { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { expect, it, vi } from 'vitest'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
-import type { InjectParams, StoredEntry } from '@deepseek-ai/dsh-client-ui-slots'
+import type { InjectParams, StoredEntry } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { stubConfigForm } from '@deepseek-ai/dsh-client-test-runtime'
 import { RemoteError, type RemoteResult, type TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
@@ -12,9 +12,10 @@ import type { CotTranslationPreferences, CotTranslationSnapshot } from '../src/p
 import type { TranslationBodyInjected } from '../src/client/TranslationBody.tsx'
 import type { TranslationFormInjected } from '../src/client/preferences-form.ts'
 import { inject, mountTranslation } from '../src/client/mount.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 const contribution: TypertRemoteContribution = { package: '@deepseek-ai/dsh-experimental-client-ui-cot-translation', descriptors: [] }
-const sourceSessionId = SessionId('reasoning-source')
+const sourceSessionId = brandString<SessionId>('reasoning-source')
 
 async function fixture(failure = false, preferences: CotTranslationPreferences = { provider: 'bing', targetLanguage: 'auto' }) {
   const ctx = new Context(), unmount = vi.fn(async () => {})
@@ -23,8 +24,7 @@ async function fixture(failure = false, preferences: CotTranslationPreferences =
   class TestRemote extends Service {
     constructor() { super(ctx, 'remote') }
     $on(event: string, listener: () => void) {
-      expect(['settings/document-updated', 'llm/adapters-updated', 'deepseek-account/session-expired',
-        'deepseek-account/model-sign-in-required', 'credentials/record-updated', 'credentials/reference-updated']).toContain(event)
+      expect(['settings/document-updated', 'llm/adapters-updated']).toContain(event)
       let group = listeners.get(event)
       if (group === undefined) { group = new Set(); listeners.set(event, group) }
       group.add(listener)
@@ -36,7 +36,7 @@ async function fixture(failure = false, preferences: CotTranslationPreferences =
   const limits = vi.fn<(signal: AbortSignal) => Promise<RemoteResult<CotTranslationSnapshot>>>(async () => failure ? { ok: false, error: new RemoteError('cotTranslation/failed', 'limits unavailable', {}) }
     : { ok: true, value: catalog })
   const translate = vi.fn(async () => ({ ok: true, value: 'translated' }))
-  ctx.provide('remote.cotTranslation', { limits, translate } as never)
+  ctx.provide('remote:cotTranslation', { limits, translate } as never)
   ctx.provide('locale', new LocaleRuntime(ctx))
   const scope = stubConfigForm<CotTranslationPreferences>()
   ctx.provide('configForms', { get: (name: string) => { expect(name).toBe('cot-translation'); return scope.scope } } as never)
@@ -72,10 +72,10 @@ it.each(['bing', 'google'] as const)('binds %s requests to each reasoning Sessio
   try {
     const dispose = await mountTranslation(b.ctx, contribution)
     const entry = b.ctx.slots.entries('conversation.chat.reasoning.body')[0]!
-    const first = injectReasoning(entry, sourceSessionId), otherSessionId = SessionId('other-reasoning-source')
+    const first = injectReasoning(entry, sourceSessionId), otherSessionId = brandString<SessionId>('other-reasoning-source')
     const second = injectReasoning(entry, otherSessionId)
     bodyFace(first); bodyFace(second)
-    const request = { text: 'original', provider, targetLanguage: 'ja', sessionId: SessionId('forged-source') }
+    const request = { text: 'original', provider, targetLanguage: 'ja', sessionId: brandString<SessionId>('forged-source') }
     const signal = new AbortController().signal
     expect(await first.translate(request, signal)).toBe('translated')
     expect(await second.translate(request, signal)).toBe('translated')
@@ -356,14 +356,14 @@ it('retains an invalidation raised synchronously while a refreshed snapshot is b
 
 it('advertises eligible paid routes without changing Bing selection or sending a translation', async () => {
   const b = await fixture()
-  b.setCatalog({ maxTextChars: 12, availableProviders: ['bing', 'google', 'deepseek-account', 'deepseek-official'],
+  b.setCatalog({ maxTextChars: 12, availableProviders: ['bing', 'google', 'llm'],
     preferences: { provider: 'bing', targetLanguage: 'auto' } })
   try {
     const dispose = await mountTranslation(b.ctx, contribution)
     const settings = b.ctx.slots.entries('plugins.bundle.config')[0]!.inject!()
     assert(typeof settings.refreshProviders === 'function')
     expect(settings.hooks).toBeTruthy()
-    const body = injectReasoning(b.ctx.slots.entries('conversation.chat.reasoning.body')[0]!, SessionId('reasoning-session'))
+    const body = injectReasoning(b.ctx.slots.entries('conversation.chat.reasoning.body')[0]!, brandString<SessionId>('reasoning-session'))
     bodyFace(body)
     expect(body.hooks.preferences.getSnapshot()).toEqual({ provider: 'bing', targetLanguage: 'auto' })
     expect(b.translate).not.toHaveBeenCalled()
@@ -371,24 +371,25 @@ it('advertises eligible paid routes without changing Bing selection or sending a
   } finally { await b.ctx.fiber.dispose() }
 })
 
-it.each(['deepseek-account', 'deepseek-official'] as const)('binds selected paid route %s and delegates unavailable cache lookup to the Host', async (provider) => {
+it('binds the auxiliary translation choice and delegates cache lookup to the Host', async () => {
+  const provider = 'llm'
   const b = await fixture(false, { provider, targetLanguage: 'auto' })
   const catalog: CotTranslationSnapshot = { maxTextChars: 12,
-    availableProviders: ['bing', 'google', 'deepseek-account', 'deepseek-official'], preferences: { provider, targetLanguage: 'auto' } }
+    availableProviders: ['bing', 'google', 'llm'], preferences: { provider, targetLanguage: 'auto' } }
   b.setCatalog(catalog)
   try {
     const dispose = await mountTranslation(b.ctx, contribution)
-    const sessionId = SessionId('existing-viewed-session')
+    const sessionId = brandString<SessionId>('existing-viewed-session')
     const body = injectReasoning(b.ctx.slots.entries('conversation.chat.reasoning.body')[0]!, sessionId)
     bodyFace(body)
     expect(b.translate).not.toHaveBeenCalled()
-    await body.translate({ text: 'original', provider, targetLanguage: 'zh', sessionId: SessionId('other-session') },
+    await body.translate({ text: 'original', provider, targetLanguage: 'zh', sessionId: brandString<SessionId>('other-session') },
       new AbortController().signal)
     expect(b.translate).toHaveBeenCalledWith({ text: 'original', provider, targetLanguage: 'zh', sessionId }, expect.any(AbortSignal))
     await body.translate({ text: 'another', provider, targetLanguage: 'zh' }, new AbortController().signal)
     expect(b.limits).toHaveBeenCalledOnce()
     b.setCatalog({ ...catalog, availableProviders: ['bing', 'google'] })
-    b.emitEvent('credentials/record-updated')
+    b.emitEvent('llm/adapters-updated')
     expect(await body.translate({ text: 'original', provider, targetLanguage: 'zh' }, new AbortController().signal)).toBe('translated')
     expect(b.translate).toHaveBeenCalledTimes(3)
     expect(body.hooks.preferences.getSnapshot()).toEqual({ provider, targetLanguage: 'auto' })
@@ -396,18 +397,17 @@ it.each(['deepseek-account', 'deepseek-official'] as const)('binds selected paid
   } finally { await b.ctx.fiber.dispose() }
 })
 
-it.each(['llm/adapters-updated', 'deepseek-account/session-expired', 'deepseek-account/model-sign-in-required',
-  'credentials/record-updated', 'credentials/reference-updated'])('refreshes eligibility when %s is forwarded', async (event) => {
+it('refreshes model availability when adapters change', async () => {
   const b = await fixture()
   try {
     const dispose = await mountTranslation(b.ctx, contribution)
     const settings = b.ctx.slots.entries('plugins.bundle.config')[0]!.inject!()
     const hooks = settings.hooks as { availableProviders: { getSnapshot: () => readonly string[] } }
     expect(hooks.availableProviders.getSnapshot()).toEqual(['bing', 'google'])
-    b.setCatalog({ maxTextChars: 12, availableProviders: ['bing', 'google', 'deepseek-official'],
+    b.setCatalog({ maxTextChars: 12, availableProviders: ['bing', 'google', 'llm'],
       preferences: { provider: 'bing', targetLanguage: 'auto' } })
-    b.emitEvent(event)
-    await vi.waitFor(() => { expect(hooks.availableProviders.getSnapshot()).toContain('deepseek-official') })
+    b.emitEvent('llm/adapters-updated')
+    await vi.waitFor(() => { expect(hooks.availableProviders.getSnapshot()).toContain('llm') })
     expect(b.translate).not.toHaveBeenCalled()
     await dispose()
   } finally { await b.ctx.fiber.dispose() }

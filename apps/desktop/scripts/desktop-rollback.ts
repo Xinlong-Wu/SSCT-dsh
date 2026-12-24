@@ -1,8 +1,8 @@
-/** Restore historical update feeds without uploading binaries or moving release tags. */
+/** Restore historical update feeds without uploading binaries. */
 import { load } from 'js-yaml'
 import { z } from 'zod'
 import type { DesktopUploadPlan } from './desktop-upload-plan.ts'
-import { desktopArtifactDigest, type DesktopPublishOperations, type DesktopRemoteObject } from './desktop-publish.ts'
+import { desktopArtifactDigest, type DesktopPublishOperations, type DesktopRemoteObject } from '@deepseek-ai/dsh-desktop-publisher/desktop-publish.ts'
 
 /** Outcome of an explicitly requested channel restoration. */
 export interface DesktopRollbackResult {
@@ -15,7 +15,7 @@ export interface DesktopRollbackResult {
  * @param plan Previously published release reconstructed from retained immutable files.
  * @param expectedVersion Version the operator expects to find online; another version stops the operation.
  * @param execute False only inspects and previews; true writes after all historical bytes are verified.
- * @param operations Remote transport and audit sink. The tag operation is never called.
+ * @param operations Remote transport and audit sink.
  * @returns Before/after YAML and whether it was written. Partial writes remain recorded for reconciliation.
  */
 export async function rollbackDesktopChannel(

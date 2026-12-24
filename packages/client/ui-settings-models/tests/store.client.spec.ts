@@ -1,10 +1,14 @@
 /** Page-store join: directory × namespaces × credentials, with last-good rows on failure. */
-import { describe, expect, it } from 'vitest'
-import type { RpcResponse } from '@deepseek-ai/dsh-api-remotes/client'
+import { describe, expect, it, vi } from 'vitest'
+import type { RpcResponse, SettingsNamespaceView } from '@deepseek-ai/dsh-api-remotes/client'
 import { RemoteError } from '@deepseek-ai/dsh-client-test-runtime'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import Schema from '@deepseek-ai/schemastery'
 import { SettingsDescribeMirror } from '@deepseek-ai/dsh-client-ui-settings/src/client/settings-mirror.ts'
+import { auxiliaryActions } from '../src/client/AuxiliaryModels.tsx'
+import { createModelsOperations } from '../src/client/operations.ts'
 import { settingsSchema } from './settings-schema.client.ts'
-import { deriveKeyRef, joinProviderDirectory, ModelsSettingsStore, providerUsable } from '../src/client/store.ts'
+import { adapterNsOf, deriveKeyRef, joinProviderDirectory, ModelsSettingsStore, providerUsable } from '../src/client/store.ts'
 
 it.each([
   ['anthropic', 'ANTHROPIC_API_KEY'],
@@ -106,7 +110,7 @@ const NAMESPACES = [
 function api(overrides: {
   accountAvailable?: boolean
   providers?: () => Promise<RpcResponse<{ providers: typeof DIRECTORY }>>
-  describeSettings?: () => Promise<RemoteAnswer<{ writable: boolean; hasDocument: boolean; namespaces: typeof NAMESPACES }>>
+  describeSettings?: () => Promise<RemoteAnswer<{ writable: boolean; hasDocument: boolean; namespaces: SettingsNamespaceView[] }>>
   describeCredentials?: (refs: readonly string[]) => Promise<RemoteAnswer<Record<string, unknown>>>
 } = {}) {
   const seenRefs: string[][] = []
@@ -129,7 +133,7 @@ function api(overrides: {
       : remoteFail(response.result.error.message)
   }
   const face = {
-    session: { modelCatalog: async () => remoteOk({ groups: overrides.accountAvailable
+    models: { catalog: async () => remoteOk({ auxiliarySlots: [], groups: overrides.accountAvailable
       ? [{ id: 'deepseek-account', models: [{ id: 'deepseek-flash' }] }] : [] }) },
     llm: {
       listProviders: () => mapProviderBatch(rows => rows
@@ -157,11 +161,88 @@ function api(overrides: {
     },
   }
   // The page plugin's context, scripted down to the namespaces it reaches.
-  const ctx = { remote: face } as never
+  const ctx = { remote: face, get: () => undefined } as never
   return { ctx, face, mirror: new SettingsDescribeMirror(ctx), seenRefs }
 }
 
 describe('ModelsSettingsStore', () => {
+  const previous: SettingsNamespaceView = {
+    ns: 'auxiliary-model', schema: {}, value: {}, autoGenerate: false, applies: 'live', secrets: [], revision: 1,
+  }
+  const saved = { ...previous, revision: 2, value: { model: 'automatic' } }
+
+  it('accepts a confirmed edit across a same-revision reload without a second provider read', async () => {
+    const { ctx, mirror, face } = api({
+      describeSettings: async () => remoteOk({ writable: true, hasDocument: false, namespaces: [{ ...previous }] }),
+    })
+    const controller = new ModelsSettingsStore(ctx, settingsSchema, mirror)
+    await controller.load()
+    const edited = mirror.namespace(previous.ns)!
+    await mirror.load()
+    expect(mirror.namespace(previous.ns)).not.toBe(edited)
+    const list = vi.spyOn(face.llm, 'listProviders').mockRejectedValue(new Error('offline'))
+    const actions = auxiliaryActions(controller, {
+      ...createModelsOperations(ctx), writeSettings: async () => ({ kind: 'written', view: saved }),
+    })
+    const result = await actions.save(edited, [{ op: 'set', path: ['model'], value: saved.value.model }])
+    expect(result).toEqual({ kind: 'written', view: saved })
+    expect(list).not.toHaveBeenCalled()
+    expect(mirror.namespace(previous.ns)).toEqual(saved)
+    expect(controller.store.getSnapshot().auxiliary).toMatchObject({ namespace: saved })
+    expect(controller.store.getSnapshot().namespaces.get(previous.ns)).toEqual(saved)
+  })
+
+  it('publishes the latest mirror revision even when a page read and an older write finish later', async () => {
+    const credentials = Promise.withResolvers<RemoteAnswer<Record<string, unknown>>>()
+    const started = Promise.withResolvers<undefined>()
+    const { ctx, mirror } = api({
+      describeSettings: async () => remoteOk({ writable: true, hasDocument: false, namespaces: [previous] }),
+      describeCredentials: () => { started.resolve(undefined); return credentials.promise },
+    })
+    const controller = new ModelsSettingsStore(ctx, settingsSchema, mirror)
+    const load = controller.load()
+    await started.promise
+    const newer = { ...previous, revision: 3 }
+    mirror.acceptView(newer)
+    controller.acceptWrite(previous, saved)
+    credentials.resolve(remoteOk({}))
+    await load
+    expect(mirror.namespace(previous.ns)).toEqual(newer)
+    expect(controller.store.getSnapshot().auxiliary).toMatchObject({ namespace: newer })
+    expect(controller.store.getSnapshot().namespaces.get(previous.ns)).toEqual(newer)
+  })
+
+  it('keeps an unanswered settings document unavailable when a write reply arrives', async () => {
+    const { ctx, mirror } = api({ describeSettings: async () => remoteFail('settings offline') })
+    const controller = new ModelsSettingsStore(ctx, settingsSchema, mirror)
+    await controller.load()
+    controller.acceptWrite(previous, saved)
+    const state = controller.store.getSnapshot()
+    expect(state).toMatchObject({ status: 'error', error: 'settings offline', writable: false })
+    expect(state.namespaces.has(previous.ns)).toBe(false)
+    expect(state.auxiliary).toBeUndefined()
+    expect(mirror.getSnapshot().view).toBeUndefined()
+  })
+
+  it('drops a catalog failure after a newer page read starts', async () => {
+    const { ctx, mirror, face } = api({
+      describeSettings: async () => remoteOk({ writable: true, hasDocument: false, namespaces: [previous] }),
+    })
+    const controller = new ModelsSettingsStore(ctx, settingsSchema, mirror)
+    vi.spyOn(face.models, 'catalog').mockImplementationOnce(async () => {
+      void controller.load()
+      return remoteFail('obsolete catalog')
+    })
+    const published = vi.fn()
+    const unsubscribe = controller.store.subscribe(() => {
+      const state = controller.store.getSnapshot()
+      if (state.status === 'ready') published(state.auxiliary)
+    })
+    await controller.load()
+    unsubscribe()
+    expect(published).toHaveBeenCalledExactlyOnceWith({ catalog: { groups: [], auxiliarySlots: [] }, namespace: previous })
+  })
+
   it('describes native variables without exposing secret values and respects the 64-reference limit', async () => {
     const providers = Array.from({ length: 65 }, (_, index) => ({
       provider: `fixture-${index}`, displayName: 'fixture', settingsNs: 'llm-pi-ai', settingsPath: ['providers', `fixture-${index}`], active: false,
@@ -191,19 +272,56 @@ describe('ModelsSettingsStore', () => {
     expect(byProvider.get('deepseek-official')).toMatchObject({
       configured: true,
       removable: false,
+      adapterNs: 'llm-deepseek',
       apiKeyEnv: 'DEEPSEEK_API_KEY',
       credential: { configured: false, writable: true },
     })
     expect(byProvider.get('openai')).toMatchObject({
       configured: true,
       removable: true,
+      adapterNs: 'llm-pi-ai',
       apiKeyEnv: 'OPENAI_API_KEY',
       credential: { configured: true },
     })
     expect(byProvider.get('anthropic')).toMatchObject({ configured: false, removable: false })
     expect(byProvider.get('anthropic')?.apiKeyEnv).toBeUndefined()
-    expect(byProvider.get('ghost')).toMatchObject({ configured: false, removable: false })
+    // A route without a mounted namespace keeps its directory address as its adapter.
+    expect(byProvider.get('ghost')).toMatchObject({ configured: false, removable: false, adapterNs: '' })
     expect(state.namespaces.get('llm-pi-ai')?.ns).toBe('llm-pi-ai')
+  })
+
+  it('names the pi-ai adapter for a namespace whose whole form is a pi-ai profile, and the namespace itself otherwise', async () => {
+    const form = (schema: Schema): JsonValue => JSON.parse(JSON.stringify(schema.toJSON())) as JsonValue
+    const profile = { apiKeyEnv: Schema.string(), baseURL: Schema.string(), models: Schema.array(Schema.string()) }
+    const view = (ns: string, schema: Schema, value: JsonValue = {}): SettingsNamespaceView =>
+      ({ ns, schema: form(schema), value, autoGenerate: false, applies: 'live', secrets: [], revision: 0 })
+    const piAi = view('llm-pi-ai', Schema.object({ providers: Schema.dict(Schema.object(profile)) }))
+    // A provider row declares the same fields in any order, at the root of a namespace of its own.
+    const row = view('hub-team', Schema.object({ models: profile.models, baseURL: profile.baseURL, apiKeyEnv: profile.apiKeyEnv }), { apiKeyEnv: 'TEAM_KEY' })
+    expect(adapterNsOf(row, piAi, settingsSchema)).toBe('llm-pi-ai')
+    expect(adapterNsOf(piAi, piAi, settingsSchema)).toBe('llm-pi-ai')
+    // A form with one field more or less is another plugin's.
+    expect(adapterNsOf(view('wider', Schema.object({ ...profile, extra: Schema.string() })), piAi, settingsSchema)).toBe('wider')
+    expect(adapterNsOf(view('narrower', Schema.object({ apiKeyEnv: profile.apiKeyEnv })), piAi, settingsSchema)).toBe('narrower')
+    // Without the adapter mounted, or with an adapter form that declares no profile, nothing is a provider row.
+    expect(adapterNsOf(row, undefined, settingsSchema)).toBe('hub-team')
+    const bare = view('llm-pi-ai', Schema.object({}))
+    expect(adapterNsOf(view('empty', Schema.object({})), bare, settingsSchema)).toBe('empty')
+
+    const { ctx, mirror } = api({
+      providers: () => Promise.resolve(ok({ providers: [
+        ...DIRECTORY,
+        { provider: 'team', displayName: 'Team', settingsNs: 'hub-team', settingsPath: [], active: true },
+      ] })),
+      describeSettings: () => Promise.resolve(remoteOk({ writable: true, hasDocument: false, namespaces: [
+        ...NAMESPACES.filter(namespace => namespace.ns !== 'llm-pi-ai'), piAi, row,
+      ] })),
+    })
+    const store = new ModelsSettingsStore(ctx, settingsSchema, mirror)
+    await store.load()
+    const team = store.store.getSnapshot().rows.find(entry => entry.entry.provider === 'team')
+    // The row's whole config section is the route's profile, and the row is not the page's to remove.
+    expect(team).toMatchObject({ configured: true, removable: false, adapterNs: 'llm-pi-ai', apiKeyEnv: 'TEAM_KEY' })
   })
 
   it('degrades the credential badge, not the page, when the credential domain fails', async () => {

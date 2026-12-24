@@ -1,11 +1,12 @@
-import { unsupportedModel } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createUnpublishedSession, MemorySessionDataService, unsupportedModel, registerTestAgent } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { type SessionId } from '@deepseek-ai/dsh-session'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent, AgentCancelCause, AgentStatus, CancelOptions } from '@deepseek-ai/dsh-agent'
 import type { SessionActivity } from '@deepseek-ai/dsh-workspace'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 type CancelCall = [AgentCancelCause, CancelOptions | undefined]
 
@@ -13,19 +14,20 @@ type CancelCall = [AgentCancelCause, CancelOptions | undefined]
 type LiveAgent = Agent & { cancels: CancelCall[]; setStatus(status: AgentStatus): void }
 
 async function liveAgent(ctx: Context, rawId: string, initial: AgentStatus): Promise<LiveAgent> {
-  const id = SessionId(rawId)
+  const id = brandString<SessionId>(rawId)
   const cancels: CancelCall[] = []
   let status = initial
   const agent: LiveAgent = {
     id,
     options: {},
-    session: Session.create(id),
+    session: await createUnpublishedSession(ctx, { id }),
     model: unsupportedModel(),
     inbox: { nextTurn: [], nextStep: [] } as never,
     get status() { return status },
     ctx,
     send: () => {},
     followup: () => {},
+    wake: () => {},
     steer: () => ({ outcome: Promise.resolve({ status: 'rejected' as const }) }),
     inject: () => {},
     cancel: (cause, options) => { cancels.push([cause, options]) },
@@ -34,7 +36,7 @@ async function liveAgent(ctx: Context, rawId: string, initial: AgentStatus): Pro
     cancels,
     setStatus: (next) => { status = next },
   }
-  await ctx.agents.register(agent)
+  await registerTestAgent(ctx, agent)
   return agent
 }
 
@@ -49,6 +51,7 @@ function stop(ctx: Context, sessionId: SessionId): Promise<void> {
 describe('Turn archive admission', () => {
   it('reports the turn family only while the session\'s Agent is running, ahead of later providers', async () => {
     const ctx = new Context()
+    await ctx.plugin(MemorySessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(AgentRegistry)
     const agent = await liveAgent(ctx, 'busy', 'running')
@@ -56,15 +59,16 @@ describe('Turn archive admission', () => {
     ctx.on('workspace/session-activity', async (_request, next) => [...(await next()), { kind: 'probe' }])
 
     expect(await ask(ctx, agent.id)).toEqual([{ kind: 'turn' }, { kind: 'probe' }])
-    expect(await ask(ctx, SessionId('quiet'))).toEqual([{ kind: 'probe' }])
+    expect(await ask(ctx, brandString<SessionId>('quiet'))).toEqual([{ kind: 'probe' }])
     // A Session without a live Agent has no turn that could run.
-    expect(await ask(ctx, SessionId('cold-or-unknown'))).toEqual([{ kind: 'probe' }])
+    expect(await ask(ctx, brandString<SessionId>('cold-or-unknown'))).toEqual([{ kind: 'probe' }])
     agent.setStatus('idle')
     expect(await ask(ctx, agent.id)).toEqual([{ kind: 'probe' }])
   })
 
   it('cancels a running turn with the user cause and without keeping the inbox, and leaves the rest alone', async () => {
     const ctx = new Context()
+    await ctx.plugin(MemorySessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(AgentRegistry)
     const running = await liveAgent(ctx, 'stop-me', 'running')
@@ -72,13 +76,14 @@ describe('Turn archive admission', () => {
 
     await stop(ctx, running.id)
     await stop(ctx, idle.id)
-    await stop(ctx, SessionId('nobody'))
+    await stop(ctx, brandString<SessionId>('nobody'))
     expect(running.cancels).toEqual([[{ kind: 'user' }, undefined]])
     expect(idle.cancels).toEqual([])
   })
 
   it('stops answering once the registry fiber is disposed', async () => {
     const ctx = new Context()
+    await ctx.plugin(MemorySessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     const fiber = await ctx.plugin(AgentRegistry)
     const agent = await liveAgent(ctx, 'watched', 'running')

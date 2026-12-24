@@ -8,6 +8,7 @@
  * CALLING fiber, so disposing it must remove them (HMR safety).
  */
 import { Context } from '@deepseek-ai/cordis'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import { describe, expect, it, vi } from 'vitest'
 import type { FC } from 'react'
 import type {
@@ -25,9 +26,9 @@ const C: FC<object> = () => null
 /** The exact running package carried by a Client dispatch. */
 function pkg(): DynamicCordisPackage {
   return {
-    pluginId: 'dyn-1' as CordisDynamicPluginId,
-    packageId: 'pkg-1' as CordisDynamicPackageId,
-    pluginRunId: 'run-1' as CordisDynamicPluginRunId,
+    pluginId: brandString<CordisDynamicPluginId>('dyn-1'),
+    packageId: brandString<CordisDynamicPackageId>('pkg-1'),
+    pluginRunId: brandString<CordisDynamicPluginRunId>('run-1'),
     name: 'demo',
   }
 }
@@ -143,6 +144,15 @@ describe('facade surface', () => {
   it('passes a primitive service through untouched', async () => {
     const bench = await boot(['flag'], { flag: 'on' })
     expect(bench.facade.flag).toBe('on')
+  })
+
+  it('resolves a legacy dot-separated declaration and property read (P19)', async () => {
+    // Cordis normalizes the declaration to `probe:child`; the façade must
+    // normalize the requested property name the same way before gating it.
+    const bench = await boot(['probe.child'], { 'probe.child': { ping: () => 'pong' } })
+    const child = bench.facade['probe.child'] as { ping(): string }
+    expect(child.ping()).toBe('pong')
+    expect('probe.child' in bench.facade).toBe(true)
   })
 })
 

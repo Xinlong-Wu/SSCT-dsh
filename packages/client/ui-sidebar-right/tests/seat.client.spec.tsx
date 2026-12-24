@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { syncedConfig } from '@deepseek-ai/dsh-client-test-runtime'
 import { apply as applyMenus, inject as injectMenus } from '@deepseek-ai/dsh-client-ui-context-menu/client'
 /** Sidebar presentation and tab subscriptions through the production slot renderer. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -8,10 +9,10 @@ import { SlotTestRuntime, type SlotView } from '@deepseek-ai/dsh-client-test-run
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { ShortcutCatalogEntry, ShortcutCommandId } from '@deepseek-ai/dsh-client-shortcuts/client'
-import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
-import type { PaneId, SplitId, TabId } from '@deepseek-ai/dsh-client-ui-dockkit'
-import { dockPaneIds, getPane } from '@deepseek-ai/dsh-client-ui-dockkit'
+import type { PaneId, SplitId, TabId } from '@deepseek-ai/dsh-client-ui-dockkit/client'
+import { dockPaneIds, getPane } from '@deepseek-ai/dsh-client-ui-dockkit/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { apply, inject } from '../src/client/index.ts'
 import { intentsFor } from '../src/client/shell/SidebarRight.tsx'
@@ -20,13 +21,19 @@ import { ShortcutRegistry } from '@deepseek-ai/dsh-client-shortcuts/src/client/r
 import type { SidebarRightTabInfo, SidebarRightTabMenuOwnerProps } from '../src/client/contract/slots.ts'
 import type { createSidebarRightStore } from '../src/client/stores.ts'
 
+declare module '@deepseek-ai/dsh-client-ui-sidebar-right/client' {
+  interface SidebarRightTabParamsMap {
+    'transient-view': { text: string }
+  }
+}
+
 declare module '../src/client/contract/params.ts' {
   interface SidebarRightResourceParamsMap {
     test: { line?: number; x?: number }
   }
 }
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface SlotMap {
     /** A Conversation-column stand-in rendered before the seat, opening a resource as soon as a seat is mounted. */
     'sidebar-right.test.opener': { kind: 'single'; scope: 'session'; owner: { armed: boolean } }
@@ -81,7 +88,7 @@ async function mountSeat(viewportWidth = 1440, canShow = true, entryCount = 0, o
   const catalog = createSnapshotStore<readonly ShortcutCatalogEntry[]>([])
   runtime.ctx.provide('shortcuts', { register: () => () => {}, catalog } as never)
   runtime.slots.installLocale(locale)
-  await runtime.mount({ inject: [...injectMenus], apply: applyMenus })
+  await runtime.mount({ inject: [...injectMenus], apply: applyMenus }, syncedConfig({ resolutionTimeoutMs: 1000 }))
   await runtime.declare({
     'sidebar-right.test.opener': { kind: 'single', scope: 'session' },
     'rightbar': { kind: 'single', scope: 'root' },
@@ -89,7 +96,7 @@ async function mountSeat(viewportWidth = 1440, canShow = true, entryCount = 0, o
     'conversation.session.header.corner': { kind: 'single', scope: 'session' },
   })
   await runtime.sessions.add({ id: SESSION })
-  let reference = runtime.sessions.retainFor(runtime.ctx, SESSION, { source: 'mainView' })
+  let reference = runtime.sessions.retainFor(runtime.ctx, SESSION, { source: 'mainView', facets: { conversation: true } })
   const feature = await runtime.mount({ inject: [...inject], apply })
   // The frame mounts the Conversation column before the right column, so a
   // Conversation component's mount effect runs before the seat's. The opener
@@ -160,7 +167,7 @@ async function mountSeat(viewportWidth = 1440, canShow = true, entryCount = 0, o
     return controller.active()!
   }
   const selectSession = (id: SessionId): void => {
-    const next = runtime.sessions.retainFor(runtime.ctx, id, { source: 'mainView' })
+    const next = runtime.sessions.retainFor(runtime.ctx, id, { source: 'mainView', facets: { conversation: true } })
     reference.release()
     reference = next
   }
@@ -170,6 +177,26 @@ async function mountSeat(viewportWidth = 1440, canShow = true, entryCount = 0, o
     openerView: () => openerView!,
   }
 }
+
+it('keeps an openContent body and its navigation through tab and Session switches', async () => {
+  const h = await mountSeat()
+  act(() => { h.registerPage('transient-view') })
+  act(() => { h.controller.openContent('transient-view', { text: 'In memory' }, { key: 'k' }) })
+  const tab = h.controller.active()!
+  const selector = `[data-tab-body="${tab.id}"]`
+  const body = element(h.view.container, selector)
+  act(() => { h.controller.openTab('guide') })
+  expect(body.isConnected).toBe(true)
+  await act(async () => { await h.runtime.sessions.add({ id: OTHER }) })
+  act(() => { h.selectSession(OTHER) })
+  expect(body.isConnected).toBe(true)
+  act(() => { h.selectSession(SESSION) })
+  act(() => { h.controller.focus(tab.id) })
+  expect(element(h.view.container, selector)).toBe(body)
+  expect(h.bodies.get(tab.id)?.tab.navigation.params).toEqual({ text: 'In memory' })
+  act(() => { h.controller.close(tab.id) })
+  expect(body.isConnected).toBe(false)
+})
 
 it('keeps duplicate Session Tabs independent and preserves a body through docking and float focus', async () => {
   const h = await mountSeat()
@@ -475,11 +502,37 @@ describe('RightbarSeat presentation', () => {
     const retained = h.layout()
     act(() => { h.runtime.panelInfo.set({ activePanelId: 'other-panel' as MainPanelId }) })
     expect(element(h.view.container, '[data-sidebar-right-session]').hidden).toBe(true)
-    expect(h.frame.closeRightbar).toHaveBeenCalled()
+    expect(h.frame.closeRightbar).toHaveBeenLastCalledWith(true)
     expect(h.layout()).toBe(retained)
+    h.frame.openRightbar.mockClear()
     act(() => { h.runtime.panelInfo.set({ activePanelId: null }) })
     expect(h.view.container.querySelector('[data-sidebar-right-panel]')).not.toBeNull()
+    // The frame gets the recorded panel before the returning seat reports the same one.
+    expect(h.frame.openRightbar.mock.calls).toEqual([[true, false, true], [true, false]])
     expect(h.layout()).toBe(retained)
+  })
+
+  it('reports a Session switch as instant before the arriving seat reports, and a toggle there as eased', async () => {
+    const h = await mountSeat()
+    h.open()
+    // A Session that was never on screen renders its saved layout, here a copy of the open one.
+    const saved = JSON.parse(localStorage.getItem(`dsh.sidebar-right.v1.${SESSION}`) ?? '') as { bySession: Record<string, unknown> }
+    localStorage.setItem(`dsh.sidebar-right.v1.${OTHER}`, JSON.stringify({ bySession: { [OTHER]: saved.bySession[SESSION] } }))
+    await act(async () => { await h.runtime.sessions.add({ id: OTHER }) })
+    h.frame.openRightbar.mockClear()
+    h.frame.closeRightbar.mockClear()
+    act(() => { h.selectSession(OTHER) })
+    expect(h.frame.openRightbar.mock.calls).toEqual([[true, false, true], [true, false]])
+    // The leaving seat reports nothing.
+    expect(h.frame.closeRightbar).not.toHaveBeenCalled()
+    act(() => { h.controller.toggleExpanded() })
+    expect(h.frame.closeRightbar.mock.calls).toEqual([[]])
+    // A Session that was on screen before is reported from the store its seat left behind.
+    h.frame.openRightbar.mockClear()
+    act(() => { h.selectSession(SESSION) })
+    expect(h.frame.openRightbar.mock.calls).toEqual([[true, false, true], [true, false]])
+    act(() => { h.selectSession(OTHER) })
+    expect(h.frame.closeRightbar.mock.calls).toEqual([[], [true], []])
   })
 
   it('names the on-screen Session before a Conversation opener acts in the commit that returns from a global panel', async () => {
@@ -604,7 +657,31 @@ describe('RightbarSeat presentation', () => {
     expect(getPane(h.layout(), h.layout().rootId).tabs).toHaveLength(1)
   })
 
-  it('keeps the panel mounted while collapsed and releases the frame on unmount', async () => {
+  it('hands the track back when the on-screen seat crashes, and reports no panel for later Sessions', async () => {
+    const h = await mountSeat()
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    h.open()
+    const saved = JSON.parse(localStorage.getItem(`dsh.sidebar-right.v1.${SESSION}`) ?? '') as { bySession: Record<string, unknown> }
+    localStorage.setItem(`dsh.sidebar-right.v1.${OTHER}`, JSON.stringify({ bySession: { [OTHER]: saved.bySession[SESSION] } }))
+    await act(async () => { await h.runtime.sessions.add({ id: OTHER }) })
+    act(() => { h.controller.toggleExpanded() })
+    h.frame.openRightbar.mockClear()
+    h.frame.closeRightbar.mockClear()
+    // The seat's next report throws in its layout effect, which the slot boundary treats as a crash of the seat.
+    h.frame.openRightbar.mockImplementationOnce(() => { throw new Error('seat crashed') })
+    act(() => { h.controller.toggleExpanded() })
+    expect(errors.mock.calls.map(call => String(call[0])).some(text => text.includes('slot entry crashed'))).toBe(true)
+    expect(h.view.container.querySelector('[data-sidebar-right-panel]')).toBeNull()
+    // Its Session is still the one on screen, so the unmounting seat's report reaches the frame.
+    expect(h.frame.closeRightbar.mock.calls).toEqual([[]])
+    // The crash retired the seat registration for every Session: a recorded panel has nothing to draw it.
+    h.frame.openRightbar.mockClear()
+    act(() => { h.selectSession(OTHER) })
+    expect(h.frame.openRightbar).not.toHaveBeenCalled()
+    expect(h.frame.closeRightbar).toHaveBeenLastCalledWith(true)
+  })
+
+  it('keeps the panel mounted while collapsed, and the plugin releases the frame on unload', async () => {
     const h = await mountSeat()
     const panel = element(h.view.container, '[data-sidebar-right-panel]')
     expect(panel.hasAttribute('data-sidebar-right-open')).toBe(false)
@@ -614,8 +691,10 @@ describe('RightbarSeat presentation', () => {
     expect(element(h.view.container, '[data-sidebar-right-panel]')).toBe(panel)
     expect(panel.hasAttribute('data-sidebar-right-open')).toBe(true)
     expect(h.frame.openRightbar).toHaveBeenLastCalledWith(true, false)
+    h.frame.closeRightbar.mockClear()
     await h.runtime.dispose()
-    expect(h.frame.closeRightbar).toHaveBeenCalled()
+    // The seat unmounts while its Session is on screen and hands the track back; the plugin then reports no Session.
+    expect(h.frame.closeRightbar.mock.calls).toEqual([[], [true]])
   })
 
   it('marks the panel as opening from the opening render until its slide ends', async () => {
@@ -645,21 +724,37 @@ describe('RightbarSeat presentation', () => {
     expect(panel.hasAttribute('data-sidebar-right-opening')).toBe(false)
   })
 
+  it('resizes the split panel without writing an inherited slide distance', async () => {
+    const h = await mountSeat()
+    h.open()
+    const panel = element(h.view.container, '[data-sidebar-right-panel]')
+    fireEvent.transitionEnd(element(panel, "[data-dockkit-host='dock']"))
+    act(() => { h.actions.splitPane(SESSION) })
+    expect(h.view.container.querySelectorAll('[data-dockkit-pane]')).toHaveLength(2)
+    for (const width of [518, 620]) {
+      h.view.update({ width, viewportWidth: 1440, canShow: true })
+      expect(panel.style.getPropertyValue('--dsh-sidebar-right-panel-width')).toBe(`${width}px`)
+      expect(panel.style.getPropertyValue('--dsh-sidebar-width')).toBe('')
+    }
+    act(() => { h.actions.setExpanded(SESSION, false) })
+    expect(panel.style.getPropertyValue('--dsh-sidebar-right-panel-width')).toBe('620px')
+  })
+
   it('fills the viewport without replacing the content tree or releasing the wide track', async () => {
     const h = await mountSeat()
     const tab = h.open()
     const panel = element(h.view.container, '[data-sidebar-right-panel]')
     const body = element(h.view.container, '[data-tab-body]')
-    expect(panel.style.width).toBe('420px')
+    expect(panel.style.getPropertyValue('--dsh-sidebar-right-panel-width')).toBe('420px')
     fireEvent.click(element(h.view.container, '[data-sidebar-right-mode]'))
     expect(h.layout().mode).toBe('fullscreen')
-    expect(panel.style.width).toBe('100vw')
+    expect(panel.style.getPropertyValue('--dsh-sidebar-right-panel-width')).toBe('calc(100vw + 1px)')
     expect(panel.dataset['sidebarRightPanel']).toBe('fullscreen')
     expect(element(h.view.container, '[data-tab-body]')).toBe(body)
     expect(h.frame.openRightbar).toHaveBeenLastCalledWith(true, true)
     expect(h.bodies.get(tab.id)?.sidebar).toEqual({ expanded: true, fullscreen: true })
     fireEvent.click(element(h.view.container, '[data-sidebar-right-mode]'))
-    expect(panel.style.width).toBe('420px')
+    expect(panel.style.getPropertyValue('--dsh-sidebar-right-panel-width')).toBe('420px')
     expect(element(h.view.container, '[data-tab-body]')).toBe(body)
     expect(h.frame.openRightbar).toHaveBeenLastCalledWith(true, false)
     fireEvent.click(element(h.view.container, '[data-sidebar-right-toggle]'))

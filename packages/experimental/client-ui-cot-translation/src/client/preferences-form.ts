@@ -1,12 +1,14 @@
 /** Staged translation preferences using the shared Plugins form model. */
 import { SettingsFormModel, settingsTextField, type SettingsFieldState, type SettingsFormActions,
-  type SettingsFormScope, type SettingsFormShell } from '@deepseek-ai/dsh-client-ui-primitives'
+  type SettingsFormScope, type SettingsFormShell } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { LANGUAGE_PREFERENCE_PATTERN, PROVIDER_PREFERENCES, type CotTranslationPreferences } from '../preferences.ts'
 
 /** Current drafts and the shared form status. */
 export interface TranslationFormState extends SettingsFormShell {
   provider: SettingsFieldState
+  /** Service in use until the Host accepts a change. */
+  savedProvider: CotTranslationPreferences['provider'] | undefined
   targetLanguage: SettingsFieldState
 }
 
@@ -35,6 +37,7 @@ export class TranslationPreferencesForm {
         ? { kind: 'set', value: text.trim() } : undefined,
     }])
     this.state = this.form.bind(() => ({ ...this.form.shell(), provider: this.form.field('provider'),
+      savedProvider: scope.getSnapshot().value?.provider,
       targetLanguage: this.form.field('targetLanguage') }))
   }
 

@@ -1,5 +1,5 @@
 /** Recorded-value formatting shared by entity lists and inspection results. */
-import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
+import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ToolDetailItem, ToolDetailsModel } from '../components/ToolDetails.tsx'
 
 /** Translator supplied by the conversation slot. */
@@ -39,6 +39,7 @@ export function detailJson(text: string): unknown {
 }
 
 const STATUS_KEYS = {
+  corrupt: 'detail.status.corrupt', unsupported: 'detail.status.unsupported', unavailable: 'detail.status.unavailable',
   running: 'detail.status.running', idle: 'detail.status.idle', ready: 'detail.status.ready',
   inactive: 'detail.status.inactive', provisioning: 'detail.status.provisioning',
   failed: 'detail.status.failed', error: 'detail.status.failed',
@@ -77,7 +78,7 @@ const FIELD_KEYS = {
   messageId: 'detail.field.messageId', status: 'detail.state', root: 'detail.field.root',
   pid: 'detail.field.pid', type: 'detail.field.type', time: 'detail.field.time',
   seq: 'detail.field.seq', turn: 'detail.field.turn', step: 'detail.field.step', callId: 'detail.field.callId',
-  agentsStarted: 'detail.field.agents', output: 'row.output', result: 'detail.field.result',
+  output: 'row.output', result: 'detail.field.result',
 } as const
 
 /**

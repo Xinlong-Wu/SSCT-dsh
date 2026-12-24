@@ -67,6 +67,8 @@ export interface PromptError {
 
 /** Immutable Session lifecycle and control snapshot. */
 export interface SessionSnapshot {
+  /** Original project directory from the Session header, absent until a catalog row or the follow opening supplies it. */
+  readonly cwd?: string
   readonly sessionId: SessionId
   /** Local prompt-submission echoes the Host accepted and that are not yet observed as durable events or queue occurrences. */
   readonly pendingSubmissions: readonly PendingSubmission[]
@@ -74,11 +76,17 @@ export interface SessionSnapshot {
   readonly subagent: {
     readonly address: SubagentAddress
   } | null
+  /** Whether the Host Session list omits this Session: true after `api-session/removed`, false again once the Host adds or lists it. */
   readonly removed: boolean
   readonly openState: OpenState
   readonly openError: RemoteFailure | null
   readonly hasMore: boolean
+  /** This Client Session has exposed an incomplete history window; remains true across replacements. */
+  readonly historyWasPartial: boolean
+  /** Whether historyLoadStatus is loading, including Turn-jump requests. */
   readonly loadingOlder: boolean
+  /** History request status; pendingConsumption retains an unpublished ordinary page. */
+  readonly historyLoadStatus: 'idle' | 'loading' | 'pendingConsumption' | 'error'
   readonly promptError: PromptError | null
   readonly blank: boolean
   readonly lastAgentError: string | null

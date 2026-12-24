@@ -59,7 +59,7 @@ describe('owner LIVESHARE_DEBUG_READS switch', () => {
     const read = createViewerReadService({
       connection: readerConnection().connection,
       gateway: singleValueGateway(),
-      sharedSessionId: () => 'session-1',
+      sharedSessionIds: () => ['session-1'],
     })
     try {
       const opened = await read.answer(SHARE, {
@@ -82,7 +82,7 @@ describe('owner LIVESHARE_DEBUG_READS switch', () => {
       expect(observed).toHaveLength(gatedLines)
       if (gatedLines > 0) expect(observed).toEqual([...GATED_LINES])
     } finally {
-      read.close()
+      void read.close()
       if (previous === undefined) delete process.env.LIVESHARE_DEBUG_READS
       else process.env.LIVESHARE_DEBUG_READS = previous
     }

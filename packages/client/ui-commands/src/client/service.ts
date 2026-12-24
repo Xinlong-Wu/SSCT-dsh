@@ -1,16 +1,7 @@
 /**
- * CommandUiRuntime (`ctx.commandUi`): the '/' command source over the
- * session-keyed directory, the client-contribution registry, and the
- * per-session popupSelect controllers. Candidate synthesis merges the host
- * catalog with contributions by availability, gives built-in Host rows their
- * localized face (presentation.ts), then position-filters; an empty query
- * lists the Add and Commands sections in usage order, a typed query ranks
- * every row by the `/` menu's shared name-and-label ranking (ui-primitives
- * `rankByName`). A host/contribution name collision fails loud. Every
- * execute addresses the session's agent by sessionId — sessions are always
- * agent-backed.
- * Catalog RPCs retain an existing Client Session through completion and
- * wait for its initial history open to succeed before contacting the Host.
+ * Combines Host and Client commands per Session. Match names and labels only so a description match cannot
+ * steal Enter from another source. Retain the Session for catalog reads and await its initial history.
+ * @see [Kinds and decorations](../../README.md#kinds-and-decorations)
  */
 import { Service } from '@deepseek-ai/cordis'
 import type { Context } from '@deepseek-ai/cordis'
@@ -23,7 +14,7 @@ import type { ISessions, SessionBinding } from '@deepseek-ai/dsh-api-session-con
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { WeakMapWithValues } from '@deepseek-ai/dsh-util-values'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-locale/client'
-import { rankByName } from '@deepseek-ai/dsh-client-ui-primitives'
+import { TextSearchIndex } from '@deepseek-ai/dsh-util-text-search'
 import type {
   CandidateRequest, ClientSessionContext, CommandClaim, PickOutcome, InputTriggerCandidate, InputTriggerPick,
   SubmitAttachment, SubmitEnvelope, SubmitOutcome,
@@ -74,7 +65,7 @@ interface LiveState {
 
 /** Command surface: session-keyed directory + '/' source + contribution registry + per-session popups. */
 export class CommandUiRuntime extends Service implements CommandUiContract {
-  static inject = ['inputTriggers', 'sessions', 'remote', 'remote.commands']
+  static inject = ['inputTriggers', 'sessions', 'remote', 'remote:commands']
 
   private readonly directory: CommandDirectory
   private readonly live: LiveState = {
@@ -219,7 +210,7 @@ export class CommandUiRuntime extends Service implements CommandUiContract {
   /**
    * Menu candidates: host catalog + contribution availability, built-in rows
    * localized, then position filtering; sections for an empty query, the
-   * shared name-and-label ranking for a typed one.
+   * shared search filter for a typed one.
    */
   private async candidates(session: ClientSessionContext, req: CandidateRequest): Promise<readonly InputTriggerCandidate[]> {
     const list = await this.directory.ensureReady(session.sessionId, req.signal)
@@ -246,7 +237,7 @@ export class CommandUiRuntime extends Service implements CommandUiContract {
       })
     }
     const visible = rows.filter(c => req.position === 'leading' || c.hint === undefined)
-    return req.query === '' ? sectionRows(visible, this.t) : rankByName(visible, req.query)
+    return req.query === '' ? sectionRows(visible, this.t) : new TextSearchIndex(visible, row => ({ fuzzy: [row.name, row.label] })).search(req.query)
   }
 
   /** Decision table, menu column: contribution/decorated-host → popup or action; host input → claim; host bare → detached execute. */
@@ -301,20 +292,9 @@ export class CommandUiRuntime extends Service implements CommandUiContract {
   }
 
   /**
-   * Decision table, enter column. Strong-waits the session's catalog (a
-   * warmup failure rejects — never a silent downgrade). Contributions and
-   * bare host commands act on the bare token only; leadingInput claims
-   * args-tolerant.
-   *
-   * Envelope policy: an enter submission carrying attachments resolves only
-   * through a command declaring attachment acceptance. Every other submitting
-   * route — popup, non-accepting claim, bare detached execute — throws the
-   * refusal so the machine surfaces one composer notice and the draft and
-   * attachments stay in place; nothing executes and nothing is dropped. An
-   * action submits nothing and runs regardless.
-   *
-   * A typed token is resolved through the localized claim tokens, so a line
-   * written as `/计划` reaches the `plan` descriptor and executes as `/plan`.
+   * Await the catalog and resolve localized tokens to canonical commands. Only leadingInput accepts
+   * arguments. Refuse submissions with unsupported attachments before consuming the draft. Actions
+   * that submit nothing remain available.
    */
   private async matchEnter(
     session: ClientSessionContext,
@@ -405,15 +385,10 @@ export class CommandUiRuntime extends Service implements CommandUiContract {
   }
 
   /**
-   * The command.execute transaction, addressed to the session's agent — pure
-   * admission semantics. An unmatched line reports an error outcome (the
-   * composer's immediate admission feedback); an admitted command reports
-   * plain success regardless of its handler outcome, because the host
-   * executor durably logged the lifecycle (`command/run`/`command/done`) and
-   * the outcome renders as a persistent flow node — the composer never
-   * echoes it. A handler error result reports an error outcome so the
-   * composer keeps the draft and attachments for correction.
-   * A refused call throws.
+   * Report unmatched commands as errors and throw on Remote refusal. Admitted commands normally leave
+   * handler feedback to the transcript. With attachments, propagate a handler error so the composer
+   * keeps the draft and files.
+   * @see [Attachment-carrying submissions](../../README.md#attachment-carrying-submissions)
    */
   private async execute(
     session: ClientSessionContext,

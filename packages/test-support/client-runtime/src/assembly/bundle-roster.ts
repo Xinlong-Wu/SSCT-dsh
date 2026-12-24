@@ -1,16 +1,7 @@
 /**
- * The browser roster of a `dsh --profile`, read from its bundle patch files
- * the way the launcher composes them: each bundle's `dsh.bundle.patch` file list is
- * parsed with the include plugin's YAML dialect (`entryListSchema`) and
- * composed by its `applyEntryPatches`; every enabled row whose package
- * declares `dsh.client.platform === 'web'` becomes a roster row carrying that
- * declaration's `inject` and `immediately`; rows nested in Loader groups count
- * like the Loader counts them, a disabled group disabling every row beneath
- * it. A patch that matches nothing
- * throws here where the launcher warns. Nothing is copied from the bundles: a
- * bundle change is visible at the next import. Node only — the
- * whole-client tier runs under vitest, and this is the one place it reads the
- * repository.
+ * Derives the browser test roster from real bundle patches, respecting disabled groups. Treat unmatched
+ * patches as test failures even when the launcher only warns.
+ * @see [Roster and startup behavior](../../README.md#roster-and-startup-behavior)
  * @module @deepseek-ai/dsh-client-test-runtime/src/assembly/bundle-roster
  */
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
@@ -18,9 +9,8 @@ import { createRequire } from 'node:module'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { evaluate, isJsExpr, type EntryOptions } from '@deepseek-ai/cordis-plugin-loader'
-import { applyEntryPatches, entryListSchema, type PatchOptions } from '@deepseek-ai/cordis-plugin-include'
+import { applyEntryPatches, parseEntryYaml, type PatchOptions } from '@deepseek-ai/cordis-plugin-include'
 import { exactPackageSpecifier, parseDshClient } from '@deepseek-ai/dsh-client-modules/client'
-import * as yaml from 'js-yaml'
 import { ClientRoster, type ClientRosterRow } from './roster.ts'
 
 /**
@@ -57,7 +47,7 @@ export function bundleRoster(
   const layers = bundles.map(name => readLayer(name, anchor))
   const entries = applyEntryPatches([], layers.flatMap(layer => layer.patches), (message: string, ...args: unknown[]) => {
     throw new Error(`client-test-runtime: bundle patch ${describe(message, args)}`)
-  })
+  }).data
   const anchors = layers.map(layer => layer.manifestPath)
   const rows: ClientRosterRow[] = []
   const seen = new Set<string>()
@@ -96,7 +86,7 @@ function readLayer(bundle: string, anchor: string): BundleLayer {
   }
   const patches = files.flatMap((patch) => {
     const file = join(dirname(manifestPath), patch)
-    const parsed: unknown = yaml.load(readFileSync(file, 'utf8'), { schema: entryListSchema })
+    const parsed: unknown = parseEntryYaml(readFileSync(file, 'utf8'))
     if (!Array.isArray(parsed)) throw new Error(`client-test-runtime: ${file} must be a top-level list of patches`)
     return parsed as PatchOptions[]
   })
@@ -159,9 +149,9 @@ function describe(message: string, args: readonly unknown[]): string {
   return message.replace(/%C/g, () => JSON.stringify(args[index++]))
 }
 
-const webProfileServices: Readonly<Record<string, object | undefined>> = { profileContext: { name: 'web' } }
+const webProfileServices: Readonly<Record<string, object | undefined>> = { profileContext: { name: 'web', runtimeVersion: 'test' } }
 
-/** The `web` profile's browser roster, composed with its profile name and no business Host services. */
+/** The `web` profile's browser roster, composed with its launch metadata and no business Host services. */
 export const webApp: ClientRoster = bundleRoster(WEB_PROFILE_BUNDLES, undefined, {
   get: (name: string) => webProfileServices[name],
 })

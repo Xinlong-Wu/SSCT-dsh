@@ -3,14 +3,15 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService, createUnpublishedSession, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import * as FsObservationPolicy from '@deepseek-ai/dsh-fs-observation-policy'
 import SandboxedFileSystem from '@deepseek-ai/dsh-fs-sandbox'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import SandboxPolicyService, { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import { createScope, type Scope } from '@deepseek-ai/dsh-scope'
-import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as ToolFs from '@deepseek-ai/dsh-tool-fs'
@@ -21,7 +22,7 @@ import { installForkEnforcementForAgent, installSourceSessionAccess } from '../s
 import type { ForkToolExecution } from '../src/host/fork-tool-guard.ts'
 import { ForkRegistry } from '../src/host/fork-registry.ts'
 import { executeOneTool } from './tool-call.ts'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 
 const viewer = { providerId: 'feishu', tenantId: 'tenant-a', subjectId: 'viewer' }
 type AccessKind = 'source' | 'fork'
@@ -45,9 +46,9 @@ function describeTool(execution: ForkToolExecution) {
     : { paths: undefined, noFileEffect: false }
 }
 
-function standInAgent(id: SessionId, cwd: string): Omit<Agent, 'ctx'> {
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION, id, createdAt: 0, cwd, isSeeded: false,
+async function standInAgent(id: SessionId, cwd: string): Promise<Omit<Agent, 'ctx'>> {
+  const session = await createUnpublishedSession(ctx, {
+    id, seed: [], header: { version: SESSION_FORMAT_VERSION, id, createdAt: 0, cwd, isSeeded: false },
   })
   const unsupported = (): never => { throw new Error('this fixture does not drive an Inbox') }
   return {
@@ -57,7 +58,7 @@ function standInAgent(id: SessionId, cwd: string): Omit<Agent, 'ctx'> {
       nextTurn: [], nextStep: [], clear: unsupported, append: unsupported,
       prepend: unsupported, replace: unsupported, remove: unsupported, splice: unsupported,
     },
-    send: () => {}, followup: () => {}, steer: () => {}, inject: () => {}, cancel: () => {},
+    send: () => {}, followup: () => {}, steer: () => {}, inject: () => {}, wake: () => {}, cancel: () => {},
     whenIdle: () => Promise.resolve(),
     runMaintenance: task => task(new AbortController().signal),
   }
@@ -84,17 +85,18 @@ beforeEach(async ({ onTestFinished }) => {
   mkdirSync(deploymentRoot)
   writeFileSync(join(root, 'file.txt'), 'original\n')
   provideWorkingDirectoryFixture(ctx, root)
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
-  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: deploymentRoot })
   await ctx.plugin(SandboxedFileSystem, { cwd: deploymentRoot })
   await ctx.plugin(FsObservationPolicy)
   await ctx.plugin(ToolFs)
   if (!(ctx.fs instanceof SandboxedFileSystem)) throw new Error('the fixture requires the sandboxed filesystem')
   backend = ctx.fs
-  const key = standInAgent(SessionId('liveshare-policy-session'), root)
+  const key = await standInAgent(brandString<SessionId>('liveshare-policy-session'), root)
   let minted: Scope | undefined
   await ctx.plugin(Object.assign(
     (inner: Context) => { minted = createScope(inner, key) },
@@ -116,7 +118,7 @@ async function install(kind: AccessKind): Promise<void> {
   if (kind === 'source') {
     const access = installSourceSessionAccess({
       sessionId: agent.id, context: scope.ctx, scope: agent,
-      grantedRoot: await ctx.fs.resolve(root), cwd: root, fs: ctx.fs, tools: ctx.tools,
+      grantedRoot: await ctx.fs.resolve(root), cwd: root, fs: ctx.fs,
       describe: describeTool,
       write: { mayWrite: () => admitted },
       resolvePolicy: () => ctx.sandboxPolicy.resolve({ session: agent.session }),
@@ -127,8 +129,7 @@ async function install(kind: AccessKind): Promise<void> {
       },
     })
     disposeAccess = () => { access.dispose() }
-    expect(access.readConfined).toBe(true)
-    expect(access.writeConfined).toBe(true)
+    expect(access.tier).toBe('write')
   } else {
     disposeAccess = await installForkEnforcementForAgent(ctx, agent.id, scope.ctx, agent.session, {
       forks, describe: describeTool, write: true, authorized: () => admitted,
@@ -140,7 +141,7 @@ async function install(kind: AccessKind): Promise<void> {
 function call(name: string, args: unknown) {
   return executeOneTool(ctx, {
     signal: new AbortController().signal,
-    callId: ToolCallId(`current-policy-${++calls}`), name, arguments: args, agent,
+    callId: brandString<ToolCallId>(`current-policy-${++calls}`), name, arguments: args, agent,
   })
 }
 
@@ -155,7 +156,7 @@ function intentBarrier() {
     entered.resolve(undefined)
     await released.promise
     return next()
-  }, true)
+  }, { prepend: true })
   return { entered: entered.promise, release: () => { released.resolve(undefined) }, dispose }
 }
 
@@ -231,14 +232,14 @@ describe('LiveShare current write policy', () => {
     let refreshes = 0
     const access = installSourceSessionAccess({
       sessionId: agent.id, context: scope.ctx, scope: agent,
-      grantedRoot: await ctx.fs.resolve(root), cwd: root, fs: ctx.fs, tools: ctx.tools,
+      grantedRoot: await ctx.fs.resolve(root), cwd: root, fs: ctx.fs,
       describe: describeTool,
       write: { mayWrite: () => { mayWriteChecks += 1; return tier === 'write' } },
       refreshAuthorization: async () => { refreshes += 1 },
       resolvePolicy: () => ctx.sandboxPolicy.resolve({ session: agent.session }),
     })
     disposeAccess = () => { access.dispose() }
-    expect(access.writeConfined).toBe(true)
+    expect(access.tier).toBe('write')
     const path = join(root, 'file.txt')
     expect((await call('read', { file_path: path })).isError).toBe(false)
     const refreshesBefore = refreshes
@@ -255,6 +256,7 @@ describe('LiveShare current write policy', () => {
       const result = await pending
       expect(result.isError).toBe(true)
       expect(text(result)).toContain('does not allow writing this Session')
+      expect(result.error?.info).toEqual({ name: 'LiveshareForkDeniedError', code: 'FORK_TOOL_NOT_PERMITTED' })
       // The final gate asked again after the refresh; trusting the first verdict would have let this write
       // reach fs.writeText.
       expect(mayWriteChecks).toBe(2)

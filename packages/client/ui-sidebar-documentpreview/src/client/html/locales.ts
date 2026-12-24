@@ -17,7 +17,7 @@ export const en = {
   failed: 'This HTML document could not be previewed.',
 } satisfies Record<HtmlPreviewKey, string>
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** HTML preview selection and status text. */
     documentHtml: HtmlPreviewKey
@@ -59,9 +59,9 @@ export const de = {
 /** Russian dictionary, checked against the English keys. */
 export const ru = {
   title: 'HTML',
-  frame: 'Предварительный просмотр HTML-документа',
-  loading: 'Оформление документа...',
-  failed: 'Этот HTML-документ не удалось просмотреть.',
+  frame: 'Предпросмотр HTML-документа',
+  loading: 'Отрисовка документа…',
+  failed: 'Не удалось открыть предпросмотр этого HTML-документа.',
 } satisfies Record<keyof typeof en, string>
 
 /** Portuguese dictionary, checked against the English keys. */

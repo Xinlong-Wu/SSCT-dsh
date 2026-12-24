@@ -1,17 +1,7 @@
 /**
- * Menu reduction pure core. One group per source;
- * generation-gated settlement; empty ready groups auto-close. Zero React /
- * DOM / cordis. Stale or no-op events return the same state reference so
- * store subscribers skip re-renders.
- *
- * Roster protocol: the frozen `hit` event carries no source roster, so the
- * reducer cannot invent groups. Opening from a closed state, the shell seeds
- * the roster with {@link seedGroups} and then dispatches `hit`; a `hit`
- * while open (query refinement) resets the existing groups to pending under
- * a new generation while keeping their items on screen until the new fetch
- * settles (stale-while-revalidate — the render layer shows skeletons only
- * for a pending group with no items). Auto-close and explicit close drop
- * the groups.
+ * Seed source groups before opening. Query changes retain displayed items but advance the generation.
+ * Ignore stale results without changing state identity. Closing drops the roster.
+ * @see [Understand the implementation](../../README.md#understand-the-implementation)
  */
 import type { InputTriggerCandidate, InputTriggerSource } from '../types.ts'
 import type { ExactMatch, MenuReduce, MenuState } from './contract.ts'
@@ -49,10 +39,14 @@ const closed = (state: MenuState): MenuState =>
     ? { open: false, hit: null, generation: state.generation, groups: [], highlight: null }
     : state
 
-/** First item of the first non-empty ready group, or null. */
+/**
+ * First item in menu order, or null while an earlier group is still pending, so
+ * whichever source answers first cannot take the default highlight.
+ */
 function firstHighlight(groups: MenuState['groups']): MenuState['highlight'] {
   for (const g of groups) {
-    if (g.status === 'ready' && g.items.length > 0) return { source: g.source, index: 0 }
+    if (g.status === 'pending') return null
+    if (g.items.length > 0) return { source: g.source, index: 0 }
   }
   return null
 }
@@ -62,6 +56,17 @@ function validHighlight(highlight: MenuState['highlight'], groups: MenuState['gr
   if (!highlight) return null
   const g = groups.find(x => x.source === highlight.source)
   return g && g.status === 'ready' && highlight.index < g.items.length ? highlight : null
+}
+
+/**
+ * The highlight after a group settles or fails: kept while valid or parked on a
+ * group that is still revalidating, otherwise the first item in menu order.
+ */
+function settledHighlight(highlight: MenuState['highlight'], groups: MenuState['groups']): MenuState['highlight'] {
+  const valid = validHighlight(highlight, groups)
+  if (valid !== null) return valid
+  if (highlight && groups.some(g => g.source === highlight.source && g.status === 'pending')) return highlight
+  return firstHighlight(groups)
 }
 
 /** Flatten ready items into (source, index) positions in group order. */
@@ -116,7 +121,7 @@ export const menuReduce: MenuReduce = (state, ev) => {
       const groups = state.groups.map((g, i) =>
         i === idx ? { ...g, status: 'ready' as const, items } : g)
       if (allReadyEmpty(groups)) return closed(state)
-      const highlight = validHighlight(state.highlight, groups) ?? firstHighlight(groups)
+      const highlight = settledHighlight(state.highlight, groups)
       return { ...state, groups, highlight }
     }
     case 'source-failed': {
@@ -124,7 +129,7 @@ export const menuReduce: MenuReduce = (state, ev) => {
       if (!state.groups.some(g => g.source === ev.source)) return state
       const groups = state.groups.filter(g => g.source !== ev.source)
       if (groups.length === 0 || allReadyEmpty(groups)) return closed(state)
-      const highlight = validHighlight(state.highlight, groups) ?? firstHighlight(groups)
+      const highlight = settledHighlight(state.highlight, groups)
       return { ...state, groups, highlight }
     }
     case 'move': {

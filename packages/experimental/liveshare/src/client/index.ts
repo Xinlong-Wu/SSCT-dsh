@@ -26,13 +26,13 @@ import { setManagedShareOpener } from './share-navigation.ts'
 import { de, en, es, fr, ja, NS, pt, ru, zh, type LiveshareKey } from './locales.ts'
 import { SharedSessionOrigin, shareViewerAuthor } from './user-origin.tsx'
 import * as viewerBrand from './viewer-brand.tsx'
+import * as viewerImages from './viewer-images.ts'
 import * as viewerModel from './viewer-model.tsx'
 import * as viewerPermission from './viewer-permission.tsx'
 import * as viewerSession from './viewer-session-plugin.ts'
 import * as viewerSessionRow from './viewer-session-row.tsx'
-import * as viewerSharePath from './viewer-share-path.tsx'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     liveshare: LiveshareKey
   }
@@ -43,7 +43,7 @@ export const inject = ['slots', 'locale', 'remote']
 
 /** Viewer-page plugins, each mounted with its own service requirements. */
 const VIEWER_PLUGINS = [
-  viewerSession, viewerBrand, viewerModel, viewerPermission, viewerSessionRow, viewerSharePath,
+  viewerSession, viewerBrand, viewerModel, viewerPermission, viewerSessionRow, viewerImages,
 ]
 
 /**
@@ -72,7 +72,7 @@ export async function apply(ctx: ClientContext): Promise<() => Promise<void>> {
   ctx.slots.inject('conversation.chat.user.before', () => ctx.slots.register({
     name: 'conversation.chat.user.before',
     locale: NS,
-    select: owner => owner.kind === 'user' ? (shareViewerAuthor(owner.source) ?? null) : null,
+    select: owner => shareViewerAuthor(owner.source) ?? null,
   }, SharedSessionOrigin))
   if (isViewerPage()) {
     for (const plugin of VIEWER_PLUGINS) ctx.plugin(plugin)
@@ -88,7 +88,7 @@ export async function apply(ctx: ClientContext): Promise<() => Promise<void>> {
     await owner.remote.$mount(liveshareSharesRemote)
     // The generated namespace only exists after this fiber's own mount; injecting it on a child
     // scope reads the carrier without making the face wait for a service it creates itself.
-    owner.inject(['remote.liveshareShares'], (scope) => {
+    owner.inject(['remote:liveshareShares'], (scope) => {
       const shares: OwnerShares = scope.remote.liveshareShares
       // The transcript's attribution line reads the owner's own display name; a failed read leaves the
       // durable subject id as its only identity.

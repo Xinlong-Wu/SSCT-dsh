@@ -5,12 +5,12 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
-import SubagentRuntime from '@deepseek-ai/dsh-subagent'
+import SubagentRuntime, { NO_START_CAPABILITIES, type SubagentResult } from '@deepseek-ai/dsh-subagent'
 import type { SubagentCatalogEntry } from '@deepseek-ai/dsh-subagent'
 import * as SubagentSpawn from '@deepseek-ai/dsh-subagent-spawn-in-process'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -19,6 +19,7 @@ import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-a
 import * as tool from '../src/index.ts'
 import { parkParent } from './park-parent.ts'
 import { TestSessionQuery } from './test-session-query.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 /** One scripted response that may wait on a caller-released gate before streaming. */
 interface GatedEntry {
@@ -65,13 +66,13 @@ async function setupWith(adapter: MockAdapter | GatedAdapter) {
   roots.push(root)
   await ctx.plugin(JsonlSessionPersistence, { root })
   await ctx.plugin(TestSessionQuery)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   await mountWorkingDirectoryFixture(ctx)
   await ctx.plugin(SubagentRuntime)
   await ctx.plugin(SubagentSpawn, { providerName: 'spawn' })
   await ctx.plugin(tool)
   ctx.llm.registerAdapter(['mock'], adapter)
-  const parent = await ctx.agentLoop.create(SessionId('parent'), { provider: 'mock', model: 'mock' })
+  const parent = await ctx.agentLoop.create(brandString<SessionId>('parent'), { provider: 'mock', model: 'mock' })
   parkParent(ctx, parent)
   return { ctx, parent, adapter }
 }
@@ -94,7 +95,7 @@ function callTool(
 ) {
   return executeToolFixture(ctx, {
     signal,
-    callId: ToolCallId(`call-${++calls}`),
+    callId: brandString<ToolCallId>(`call-${++calls}`),
     name,
     arguments: args,
     ...agent !== undefined ? { agent: agent as never } : {},
@@ -109,7 +110,7 @@ async function waitNoActivation(ctx: Context, childId: SessionId): Promise<void>
 }
 
 describe('list_agents', () => {
-  it('lists a settled caller-delivery local child with its tree position', async () => {
+  it('lists a settled caller-delivery local child by name', async () => {
     const { ctx, parent } = await setup([textResponse('private result')])
     const started = await ctx.subagents.startActivation({
       delivery: 'caller', provider: 'spawn', label: 'workflow child',
@@ -121,23 +122,56 @@ describe('list_agents', () => {
 
     const result = await callTool(ctx, 'list_agents', {}, parent)
     expect(result.isError).toBe(false)
-    expect(text(result)).toBe(`${parent.id} [inactive] — root agent\n${started.childId} [inactive] parent=${parent.id} depth=1 — workflow child`)
+    expect(text(result)).toBe('Subagent capacity: running=0, limit=8\nlead [inactive] — root agent\nagent-1 [inactive] — workflow child')
+    expect(result.isError ? undefined : result.value).toEqual({ running: 0, limit: 8, agents: [
+      { name: 'lead', status: 'inactive', description: 'root agent' },
+      { name: 'agent-1', status: 'inactive', description: 'workflow child' },
+    ] })
   })
 
   it('omits external leaves without diagnostics', async () => {
     const { ctx, parent } = await setup([])
     parent.session.append('subagent/catalog', {
-      version: 2, childId: SessionId('external-child'), childCreatedAt: 1,
+      version: 2, childId: brandString<SessionId>('external-child'), childCreatedAt: 1,
       mode: 'external', label: 'external child',
     })
     const result = await callTool(ctx, 'list_agents', {}, parent)
     expect(result.isError).toBe(false)
-    expect(text(result)).toBe(`${parent.id} [inactive] — root agent`)
+    expect(text(result)).toBe('Subagent capacity: running=0, limit=8\nlead [inactive] — root agent')
+  })
+
+  it('counts a live external child even though it has no member row', async () => {
+    const { ctx, parent } = await setup([])
+    const result = Promise.withResolvers<SubagentResult>()
+    ctx.subagents.registerProvider({
+      name: 'external', inheritsParentContext: false, capabilities: NO_START_CAPABILITIES,
+      start: async () => ({
+        id: brandString<SessionId>('live-external'), result: result.promise,
+        dispose: async () => { result.resolve({ output: [], stopReason: 'completed' }) },
+      }),
+    })
+    const started = await ctx.subagents.startActivation({
+      delivery: 'caller', provider: 'external', label: 'external work',
+      prompt: [], parent, signal: testToolSignal,
+    })
+    try {
+      const listed = await callTool(ctx, 'list_agents', {}, parent)
+      expect(listed.isError ? undefined : listed.value).toEqual({
+        running: 1, limit: 8,
+        agents: [{ name: 'lead', status: 'inactive', description: 'root agent' }],
+      })
+    } finally {
+      result.resolve({ output: [], stopReason: 'completed' })
+      await started.result
+      await started.dispose()
+    }
+    const settled = await callTool(ctx, 'list_agents', {}, parent)
+    expect(settled.isError ? undefined : settled.value).toMatchObject({ running: 0, limit: 8 })
   })
 
   it('registers list_agents once, globally, without parameters', async () => {
     const { ctx } = await setup([])
-    const schemas = ctx.tools.schemas().filter(schema => schema.name === 'list_agents')
+    const schemas = ctx.tools.getAll().filter(schema => schema.name === 'list_agents')
     expect(schemas).toHaveLength(1)
     const parameters = schemas[0]!.parameters as {
       properties?: Record<string, { enum?: string[]; description?: string }>
@@ -146,6 +180,8 @@ describe('list_agents', () => {
     expect(Object.keys(parameters.properties ?? {})).toEqual([])
     expect(parameters.required ?? []).toEqual([])
     expect(schemas[0]?.description).toContain('You can message any other agent in the subagent tree')
+    expect(ctx.tools.get('list_agents')?.isConcurrencySafe?.({})).toBe(true)
+    expect(ctx.tools.get('list_agents')?.host).toBe('independent')
   })
 
   it('renders the Lead when the tree has no children', async () => {
@@ -153,7 +189,7 @@ describe('list_agents', () => {
     await ctx.sessions.flush(parent.session)
     const result = await callTool(ctx, 'list_agents', {}, parent)
     expect(result.isError).toBe(false)
-    expect(text(result)).toBe(`${parent.id} [inactive] — root agent`)
+    expect(text(result)).toBe('Subagent capacity: running=0, limit=8\nlead [inactive] — root agent')
   })
 
   it('renders direct children in array order with registry statuses', async () => {
@@ -170,7 +206,7 @@ describe('list_agents', () => {
     // from the live Agent registry, stubbed per candidate id.
     const entries = [
       {
-        id: SessionId('one-shot-child'),
+        id: brandString<SessionId>('one-shot-child'),
         createdAt: 1,
         label: 'finished once',
         mode: 'one-shot',
@@ -182,13 +218,14 @@ describe('list_agents', () => {
         mode: 'continuable',
       },
       {
-        id: SessionId('running-child'),
+        id: brandString<SessionId>('running-child'),
         createdAt: 3,
         label: 'still working',
         mode: 'continuable',
+        name: 'runner',
       },
       {
-        id: SessionId('waiting-child'),
+        id: brandString<SessionId>('waiting-child'),
         createdAt: 4,
         label: 'waiting on descendants',
         mode: 'continuable',
@@ -196,7 +233,7 @@ describe('list_agents', () => {
     ] satisfies SubagentCatalogEntry[]
     ctx.subagents.listDescendants = () => Promise.resolve(entries.map(entry => ({
       ...entry, kind: 'child' as const, activity: 'inactive' as const, hasChildren: false,
-      parentId: parent.id, depth: 1,
+      parentId: parent.id, depth: 1, ...'name' in entry ? { path: entry.name } : {},
     })))
     const agents = new Map<string, {
       status: 'running' | 'idle'
@@ -208,10 +245,10 @@ describe('list_agents', () => {
     const result = await callTool(ctx, 'list_agents', {}, parent)
     expect(result.isError).toBe(false)
     expect(text(result)).toBe(
-      `${parent.id} [inactive] — root agent\n`
-      + `${started.childId} [inactive] parent=${parent.id} depth=1 — real child\n`
-      + `running-child [running] parent=${parent.id} depth=1 — still working\n`
-      + `waiting-child [inactive] parent=${parent.id} depth=1 — waiting on descendants`,
+      'Subagent capacity: running=0, limit=8\nlead [inactive] — root agent\n'
+      + `${started.childId} [inactive] — real child\n`
+      + 'runner [running] — still working\n'
+      + 'waiting-child [inactive] — waiting on descendants',
     )
   })
 
@@ -229,7 +266,7 @@ describe('list_agents', () => {
   it('reports an unreadable historical branch alongside a settled continuable child', async () => {
     const { ctx, parent } = await setup([textResponse('done')])
     parent.session.append('subagent/catalog', {
-      version: 1, childId: SessionId('historical-one-shot'), childCreatedAt: 1,
+      version: 1, childId: brandString<SessionId>('historical-one-shot'), childCreatedAt: 1,
       mode: 'one-shot', label: 'finished once',
     })
     const started = await ctx.subagents.startActivation({ delivery: 'parent',
@@ -242,24 +279,23 @@ describe('list_agents', () => {
     const result = await callTool(ctx, 'list_agents', {}, parent)
     expect(result.isError).toBe(false)
     expect(text(result)).toBe(
-      `${parent.id} [inactive] — root agent\n`
-      + `historical-one-shot [diagnostic: unavailable] parent=${parent.id} depth=1\n`
-      + `${started.childId} [inactive] parent=${parent.id} depth=1 — summarize the doc`,
+      'Subagent capacity: running=0, limit=8\nlead [inactive] — root agent\n'
+      + 'historical-one-shot [unavailable]\n'
+      + 'agent-1 [inactive] — summarize the doc',
     )
   })
 
   it('describes inactive as turn availability and pins the status vocabulary', async () => {
     const { ctx } = await setup([])
-    const schema = ctx.tools.schemas().find(candidate => candidate.name === 'list_agents')
+    const schema = ctx.tools.getAll().find(candidate => candidate.name === 'list_agents')
     // Completion reaches the parent through its notice; listing is discovery,
     // so its inactive status must not send the model looking for a result.
     expect(schema?.description).toContain('While you remain active, you will be notified when a direct child finishes')
     expect(schema?.description).toContain('inactive means no turn is executing')
     // The enum is the closed vocabulary the model renders, so pin it rather than
     // scanning prose that legitimately reads "not to poll for completion".
-    const variants = ctx.tools.get('list_agents')?.output.schema.items?.oneOf ?? []
-    const child = variants.find(variant => variant.properties?.kind?.enum?.includes('child'))
-    expect(child?.properties?.status?.enum).toEqual(['running', 'inactive'])
+    expect(ctx.tools.get('list_agents')?.output.schema.properties?.agents?.items?.properties?.status?.enum)
+      .toEqual(['running', 'inactive', 'corrupt', 'unsupported', 'unavailable'])
   })
 
   it('fails loud when invoked without a calling agent', async () => {
@@ -267,19 +303,20 @@ describe('list_agents', () => {
     const result = await callTool(ctx, 'list_agents', {})
     expect(result.isError).toBe(true)
     expect(text(result)).toContain('requires a calling agent')
+    expect(result.error?.info).toEqual({ name: 'ToolContextUnavailableError', code: 'TOOL_CONTEXT_UNAVAILABLE' })
   })
 
   it('unregisters with its plugin fiber (HMR safety)', async () => {
     const ctx = new Context()
     contexts.add(ctx)
     await mountAgentLoopTestDependencies(ctx)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentLoop, {})
     await mountWorkingDirectoryFixture(ctx)
     await ctx.plugin(SubagentRuntime)
     const fiber = await ctx.plugin(tool)
-    expect(ctx.tools.schemas().some(schema => schema.name === 'list_agents')).toBe(true)
+    expect(ctx.tools.getAll().some(schema => schema.name === 'list_agents')).toBe(true)
     await fiber.dispose()
-    expect(ctx.tools.schemas().some(schema => schema.name === 'list_agents')).toBe(false)
+    expect(ctx.tools.getAll().some(schema => schema.name === 'list_agents')).toBe(false)
   })
 
   it('has the namespace-plugin export shape', () => {
@@ -289,7 +326,7 @@ describe('list_agents', () => {
     expect(typeof tool.apply).toBe('function')
   })
 
-  it('walks the complete descendant tree in pre-order with parent and depth annotations', async () => {
+  it('walks the complete descendant tree in pre-order with full names', async () => {
     const releaseChild = Promise.withResolvers<undefined>()
     const releaseGrandchild = Promise.withResolvers<undefined>()
     const adapter = new GatedAdapter([
@@ -321,9 +358,9 @@ describe('list_agents', () => {
     const result = await callTool(ctx, 'list_agents', {}, parent)
     expect(result.isError).toBe(false)
     expect(text(result)).toBe(
-      `${parent.id} [inactive] — root agent\n`
-      + `${started.childId} [inactive] parent=${parent.id} depth=1 — waiting branch\n`
-      + `${grandchild.childId} [running] parent=${started.childId} depth=2 — nested leaf`,
+      'Subagent capacity: running=1, limit=8\nlead [inactive] — root agent\n'
+      + 'agent-1 [inactive] — waiting branch\n'
+      + 'agent-1/agent-1 [running] — nested leaf',
     )
 
     expect(text(await callTool(ctx, 'list_agents', {}, ctx.agents.get(grandchild.childId)))).toBe(text(result))
@@ -340,7 +377,7 @@ describe('list_agents', () => {
     ctx.subagents.listDescendants = () => Promise.resolve([
       {
         kind: 'child',
-        id: SessionId('one-shot-mid'),
+        id: brandString<SessionId>('one-shot-mid'),
         label: 'one-shot intermediate',
         mode: 'one-shot',
         activity: 'inactive',
@@ -350,17 +387,17 @@ describe('list_agents', () => {
       },
       {
         kind: 'child',
-        id: SessionId('deep-leaf'),
+        id: brandString<SessionId>('deep-leaf'),
         label: 'deep leaf',
         mode: 'continuable',
         activity: 'inactive',
         hasChildren: false,
-        parentId: SessionId('one-shot-mid'),
+        parentId: brandString<SessionId>('one-shot-mid'),
         depth: 2,
       },
       {
         kind: 'diagnostic',
-        id: SessionId('broken-node'),
+        id: brandString<SessionId>('broken-node'),
         reason: 'unavailable',
         parentId: parent.id,
         depth: 1,
@@ -369,9 +406,9 @@ describe('list_agents', () => {
     const result = await callTool(ctx, 'list_agents', {}, parent)
     expect(result.isError).toBe(false)
     expect(text(result)).toBe(
-      `${parent.id} [inactive] — root agent\n`
-      + 'deep-leaf [inactive] parent=one-shot-mid depth=2 — deep leaf\n'
-      + `broken-node [diagnostic: unavailable] parent=${parent.id} depth=1`,
+      'Subagent capacity: running=0, limit=8\nlead [inactive] — root agent\n'
+      + 'deep-leaf [inactive] — deep leaf\n'
+      + 'broken-node [unavailable]',
     )
   })
 
@@ -399,11 +436,11 @@ describe('list_agents', () => {
     await vi.waitFor(() => { expect(adapter.requests).toHaveLength(4) })
 
     const expected = [
-      `${parent.id} [inactive] — root agent`,
-      `${alpha} [running] parent=${parent.id} depth=1 — alpha task`,
-      `${beta} [inactive] parent=${parent.id} depth=1 — beta task`,
-      `${gamma} [inactive] parent=${parent.id} depth=1 — gamma task`,
-      `${delta} [running] parent=${parent.id} depth=1 — delta task`,
+      'Subagent capacity: running=2, limit=8\nlead [inactive] — root agent',
+      'agent-1 [running] — alpha task',
+      'agent-2 [inactive] — beta task',
+      'agent-3 [inactive] — gamma task',
+      'agent-4 [running] — delta task',
     ].join('\n')
     for (const caller of [parent, ctx.agents.get(alpha), ctx.agents.get(delta)]) {
       const result = await callTool(ctx, 'list_agents', {}, caller)

@@ -40,7 +40,6 @@ describe('Codex provider public Loader composition', () => {
           capabilities: {
             agentOptions: false,
             agentPreset: false,
-            outputSchema: false,
             depthLimit: false,
           },
           inheritsParentContext: false,
@@ -50,7 +49,6 @@ describe('Codex provider public Loader composition', () => {
           capabilities: {
             agentOptions: false,
             agentPreset: false,
-            outputSchema: false,
             depthLimit: false,
           },
           inheritsParentContext: false,
@@ -60,7 +58,6 @@ describe('Codex provider public Loader composition', () => {
           capabilities: {
             agentOptions: false,
             agentPreset: false,
-            outputSchema: false,
             depthLimit: false,
           },
           inheritsParentContext: false,
@@ -69,17 +66,17 @@ describe('Codex provider public Loader composition', () => {
       tools: [
         {
           name: 'subagent_codex',
-          parameterNames: ['cwd', 'description', 'prompt'],
+          parameterNames: ['description', 'name', 'prompt'],
           required: ['description', 'prompt'],
         },
         {
           name: 'subagent_codex_primary',
-          parameterNames: ['cwd', 'description', 'prompt'],
+          parameterNames: ['description', 'name', 'prompt'],
           required: ['description', 'prompt'],
         },
         {
           name: 'subagent_codex_secondary',
-          parameterNames: ['cwd', 'description', 'prompt'],
+          parameterNames: ['description', 'name', 'prompt'],
           required: ['description', 'prompt'],
         },
       ],

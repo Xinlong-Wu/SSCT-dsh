@@ -7,7 +7,7 @@
  */
 
 import { packageAssetResolver } from '../package-assets.ts'
-import type { IndexInjection } from '@deepseek-ai/dsh-host-webserver'
+import type { IndexInjection } from '@deepseek-ai/dsh-host-webserver/types'
 import type {
   TunnelAbortFrame as AbortFrame,
   TunnelOutboundFrame as ResponseFrame,
@@ -482,7 +482,7 @@ export class WorkerTunnel {
     const abort: AbortFrame = { t: 'abort', id }
     try {
       this.worker.postMessage(abort)
-    } catch {
+    } catch (_workerUnreachable) {
       // The operation is already locally terminal; worker failure is reported by its owning path.
     }
   }

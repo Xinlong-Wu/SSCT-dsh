@@ -4,11 +4,11 @@
  */
 
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
+import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import type { Branded } from '@deepseek-ai/dsh-brand'
 import type {} from '@deepseek-ai/dsh-typert-protocol'
 // Type-only: the Workspace registry's archive-admission family map this plugin merges `schedule` into.
-import type {} from '@deepseek-ai/dsh-workspace/types'
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 
 /** Stable globally unique reminder identity. */
 export type ScheduleId = Branded<'ScheduleId'>
@@ -343,7 +343,15 @@ export type ScheduleTiming =
 
 /** Values used when a target creates a Session. */
 export interface ScheduleSessionCreateSpec {
-  /** Project directory of the created Session, which joins the Workspace registered there; omission uses the Host project directory. */
+  /**
+   * Project of the created Session, which starts in the main directory of the project's environment and belongs to
+   * the project. A delivery fails while no project has this id. Not accepted together with `cwd`.
+   */
+  readonly workspaceId?: WorkspaceId
+  /**
+   * Directory of a created Session that belongs to no project; no project is looked up by it. Omission of both
+   * this and `workspaceId` uses the Host project directory.
+   */
   readonly cwd?: string
   /** Agent preset of the created Session; omission uses the default preset. */
   readonly agentPreset?: string
@@ -395,7 +403,10 @@ export type ScheduleTargetRequest =
 
 /** Durable Session inbox delivery acknowledgment, not model execution completion. */
 export interface ScheduleDeliveryReceipt {
-  /** Canonical UTC target of the delivered occurrence. */
+  /**
+   * Canonical UTC occurrence target for timed delivery, or the time sampled after target resolution and before
+   * enqueue for manual and source delivery; those deliveries do not change the task's scheduled occurrence.
+   */
   readonly scheduledAt: string
   /** Canonical UTC time sampled after Session persistence acknowledged delivery. */
   readonly deliveredAt: string
@@ -405,9 +416,12 @@ export interface ScheduleDeliveryReceipt {
   readonly targetSessionId: SessionId
 }
 
-/** Saved inbox delivery with its immutable sent prompt when recorded by this Host. */
+/** Saved inbox delivery with the task's stored instruction snapshot when recorded by this Host. */
 export interface ScheduleDeliveryRecord extends ScheduleDeliveryReceipt {
-  /** Prompt sent for this occurrence; unavailable for legacy receipts. */
+  /**
+   * Stored task instruction snapshot for this occurrence, excluding delivery-added framing and source data;
+   * unavailable for legacy receipts.
+   */
   readonly prompt?: string
 }
 

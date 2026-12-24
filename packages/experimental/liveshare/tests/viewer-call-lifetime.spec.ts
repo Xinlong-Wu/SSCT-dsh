@@ -28,9 +28,9 @@ function harness() {
     return Response.json({ result: { ok: true, value: { accepted: true } } })
   })
   const read = createViewerReadService({
-    sharedSessionId: () => 'source',
+    sharedSessionIds: () => ['source'],
     viewerStillAdmitted: () => true,
-    forkStateOf: () => ({ shareId: 'share', sessionId: 'source', sessionMode: 'write',
+    forkStateOf: () => ({ shareId: 'share', sessionId: 'source', sessionIds: ['source'], sessionMode: 'write',
       allowsFork: true, viewerAdmitted: true, stopped: false }),
     connection: readers.connection,
     refreshAdmission: async () => {
@@ -41,7 +41,7 @@ function harness() {
   })
   onTestFinished(async () => {
     release.resolve(undefined)
-    read.close()
+    void read.close()
     await readers.dispose()
   })
   const call = (endpoint: 'prompt' | 'cancel', actor = alice) => {
@@ -74,7 +74,7 @@ describe('viewer call lifetime', () => {
     await fixture.opened.promise
     if (scope === 'share') fixture.read.closeShare('share')
     else if (scope === 'mode') fixture.read.cancelPendingCalls('share')
-    else fixture.read.close()
+    else void fixture.read.close()
     fixture.release.resolve(undefined)
     await rejected
     expect(fixture.committed).toEqual([])

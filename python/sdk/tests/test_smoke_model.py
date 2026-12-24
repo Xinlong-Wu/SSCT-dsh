@@ -179,25 +179,18 @@ def test_live_smoke_rejects_unrelated_tool_without_exact_receipt(
     assert live_smoke.closed
 
 
-@pytest.mark.parametrize(
-    ("prompt_name", "expected"),
-    [
-        ("SNAPSHOT_DIRECT_CHILD_PROMPT", "DIRECT_CHILD_OK"),
-        ("SNAPSHOT_WORKFLOW_CHILD_PROMPT", "WORKFLOW_CHILD_OK"),
-    ],
-)
-def test_child_prompt_precedes_runtime_context(prompt_name: str, expected: str) -> None:
+def test_child_prompt_precedes_runtime_context() -> None:
     chunks = SMOKE["completion_chunks"]({
         "messages": [
             {"role": "user", "content": [
-                {"type": "text", "text": SMOKE[prompt_name]},
+                {"type": "text", "text": SMOKE["SNAPSHOT_DIRECT_CHILD_PROMPT"]},
                 {"type": "text", "text": "Current runtime context"},
             ]},
         ],
     })
 
     assert any(
-        chunk.get("delta", {}).get("text") == expected
+        chunk.get("delta", {}).get("text") == "DIRECT_CHILD_OK"
         for chunk in chunks
     )
 
@@ -343,6 +336,35 @@ def test_snapshot_value_scrubs_system_nodes_without_erasing_header_fields() -> N
     assert normalize(header, []) == header
     empty = {"type": "system/message", "data": {"message": {"role": "system", "content": []}}}
     assert normalize(empty, []) == empty
+
+
+def test_snapshot_system_sections_preserve_separators_and_attribution() -> None:
+    source = {"kind": "system-prompt", "sections": [
+        {"name": "active", "order": 0, "state": "active", "contentIndex": 1},
+        {"name": "retired", "order": 1, "state": "retired", "contentIndex": 3},
+    ]}
+    system = {
+        "type": "system/message",
+        "data": {"message": {
+            "role": "system",
+            "content": [
+                {"type": "text", "text": "notice\n\n"},
+                {"type": "text", "text": "prompt"},
+                {"type": "text", "text": "\n\n"},
+                {"type": "text", "text": "retirement"},
+            ],
+            "source": source,
+        }},
+    }
+    normalized = SMOKE["normalize_snapshot_value"](system, [])
+    assert normalized["data"]["message"]["source"] == source
+    assert normalized["data"]["message"]["content"] == [
+        {"type": "text", "text": "{{system}}\n\n"},
+        {"type": "text", "text": "{{system}}"},
+        {"type": "text", "text": "\n\n"},
+        {"type": "text", "text": "{{system}}"},
+    ]
+    assert system["data"]["message"]["content"][1]["text"] == "prompt"
 
 
 def test_snapshot_value_preserves_deterministic_tool_repair_ids() -> None:

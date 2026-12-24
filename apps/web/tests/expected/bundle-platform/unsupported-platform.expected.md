@@ -1,1 +1,1 @@
-- status: 此插件不支持运行 DSH 的主机操作系统
+- status: 此插件不支持当前操作系统，仅支持 freebsd

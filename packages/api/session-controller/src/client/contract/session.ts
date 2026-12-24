@@ -4,11 +4,11 @@
  * ObservableSnapshot half), and orchestration code calls the behavior verbs
  * below — nothing else. Widening this interface is the explicit act of
  * widening what features may do to a session (and what every test fixture
- * must stub); implementation-internal entry points (history staging, wire-frame
- * dispatch) stay on the class, invisible out here.
+ * must stub); implementation-internal wire-frame dispatch stays on the class,
+ * invisible out here.
  */
 import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
-import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
+import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
@@ -70,6 +70,10 @@ export interface ISession {
   readonly sessionId: SessionId
   /** Host-computed projection values by key (the useProjection seat). */
   readonly projections: ProjectionsFace
+  /** @returns The local working directory, falling back to the original project directory, or undefined if unknown. */
+  workingDirectory(): string | undefined
+  /** @returns The selected execution host's directory, or the local working directory when no remote host is selected. */
+  executionWorkingDirectory(): string | undefined
   /**
    * Register one local submission echo before the caller serializes and sends
    * the prompt. The echo reconciles against Host events from then on, and
@@ -108,7 +112,7 @@ export interface ISession {
    */
   readAttachment(
     attachment: ImageAttachmentRef,
-  ): Promise<RemoteResult<{ attachment: ImageAttachmentRef; data: Uint8Array }>>
+  ): Promise<RemoteResult<{ attachment: ImageAttachmentRef; data: Uint8Array<ArrayBuffer> }>>
   /**
    * Apply one edit, remove, or Steer action to a still-pending queue occurrence.
    * @param itemId - agent-owned inbox occurrence identity.
@@ -116,6 +120,12 @@ export interface ISession {
    * @returns acceptance, or a business/transport error.
    */
   updateQueue(itemId: MessageId, action: QueueAction): Promise<RemoteResult<{ accepted: true }>>
+  /**
+   * Wake an idle Agent to consume already-pending queued messages in original
+   * order without inserting a new prompt.
+   * @returns acceptance, or a business/transport error.
+   */
+  resumeQueue(): Promise<RemoteResult<{ accepted: true }>>
   /**
    * Cancel the running turn. Pending queued work remains and resumes in FIFO
    * order after the Host reaches cancellation quiescence.
@@ -132,10 +142,18 @@ export interface ISession {
   /**
    * Extend history by at least 50 messages and two Turn starts, including a
    * partial Turn at the window's beginning. Stop at 500 messages or history
-   * exhaustion even when those minima cannot be met. Publish one prepend.
-   * @returns completion; failures land in snapshot.openState/loadingOlder.
+   * exhaustion even when those minima cannot be met. At most one page may be
+   * loading or awaiting consumption; live events remain independently visible.
+   * @param options - deferConsumption keeps the page unpublished until consumeOlder; omitted consumes before completion.
+   * @returns request completion; failures and no progress set snapshot.historyLoadStatus to error.
    */
-  loadOlder(): Promise<void>
+  loadOlder(options?: { deferConsumption?: boolean }): Promise<void>
+  /**
+   * Publish the prepared page synchronously if its generation and starting cursor still match.
+   * A terminal empty page may publish hasMore=false; an invalidated page is discarded.
+   * @returns whether a prepared page was published; false while loading, absent, or invalidated.
+   */
+  consumeOlder(): boolean
   /**
    * Page history backwards until the window covers `seq` (inclusive) — the
    * turn-jump loader. Repeated calls while a jump is paging lower its shared

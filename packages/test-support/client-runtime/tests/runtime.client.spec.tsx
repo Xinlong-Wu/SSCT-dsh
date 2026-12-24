@@ -1,4 +1,5 @@
-import { AttachmentId } from '@deepseek-ai/dsh-attachment'
+import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
+import { brandString } from '@deepseek-ai/dsh-brand'
 // @vitest-environment jsdom
 /**
  * SlotTestRuntime behavior: root declaration + rendering, session
@@ -14,14 +15,18 @@ import { act, cleanup } from '@testing-library/react'
 import { useSyncExternalStore } from 'react'
 import { createSnapshotStore, defineStore } from '@deepseek-ai/dsh-client-store'
 import { createScope, type SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/client'
+import type { EnvironmentId, EnvironmentView, WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {
-  PropsRenderSlots, SessionStandardProps, SlotRendererHost,
-} from '@deepseek-ai/dsh-client-ui-slots'
+  GlobalStandardProps, PropsRenderSlots, SessionStandardProps, SlotRendererHost,
+} from '@deepseek-ai/dsh-client-ui-slots/client'
 import { SlotTestRuntime } from '@deepseek-ai/dsh-client-test-runtime'
+import type { DirectoryResource } from '@deepseek-ai/dsh-workspace/types'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+/** Directory resources of the given paths, in order. */
+const dirs = (...paths: string[]): DirectoryResource[] => paths.map(path => ({ kind: 'dir', path }))
+
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface SlotMap {
     'trt.panel': { kind: 'single'; scope: 'root'; owner: { label?: string } }
     'trt.chat': { kind: 'single'; scope: 'session' }
@@ -264,11 +269,22 @@ describe('sessions', () => {
     const second = runtime.sessions.retain(id, { source: 'testOperation' })
     const scope = first.binding.ctx
     await Promise.all([first.ready, second.ready])
-    expect(info.getSnapshot()).toEqual({ referenceCount: 2, retainedBy: { testOperation: 2 } })
+    expect(info.getSnapshot()).toEqual({ referenceCount: 2, retainedBy: { testOperation: 2 }, connectionCount: 2 })
     expect(runtime.sessions.list.getSnapshot().byId[id]?.retainedBy).toEqual({ testOperation: 2 })
+    expect('retainedFacets' in info.getSnapshot()).toBe(false)
+    const rendered = runtime.sessions.retain(id)
+    expect(info.getSnapshot().retainedFacets).toEqual({ conversation: 1 })
+    rendered.release()
+    const draftHeld = runtime.sessions.retain(id, { source: 'testOperation', connection: false })
+    await draftHeld.ready
+    expect(info.getSnapshot()).toMatchObject({ referenceCount: 3, connectionCount: 2 })
     first.release()
-    expect(info.getSnapshot()).toEqual({ referenceCount: 1, retainedBy: { testOperation: 1 } })
     second.release()
+    expect(info.getSnapshot()).toEqual({ referenceCount: 1, retainedBy: { testOperation: 1 } })
+    const another = runtime.sessions.retain(id, { source: 'testOperation', connection: false })
+    another.release()
+    draftHeld.release()
+    expect('retainedFacets' in info.getSnapshot()).toBe(false)
     await scope.fiber.dispose()
     expect(info.getSnapshot()).toEqual({ referenceCount: 0, retainedBy: {} })
 
@@ -566,7 +582,7 @@ describe('workspaces', () => {
       const signal = new AbortController().signal
       await expect(runtime.workspaces.initializeDefault(signal)).resolves.toBeUndefined()
       const workspace = {
-        workspaceId: 'default' as WorkspaceId, title: 'default-workspace', path: '/default', sessionIds: [],
+        workspaceId: 'default' as WorkspaceId, defaultEnvironmentId: 'env-default' as EnvironmentId, title: 'default-workspace', path: '/default', sessionIds: [],
         createdAt: '2026-09-20T00:00:00Z', updatedAt: '2026-09-20T00:00:00Z',
       }
       const initialize = vi.fn(async () => workspace)
@@ -590,7 +606,7 @@ describe('feature mount and disposal', () => {
     const feature = await runtime.mount({
       inject: ['slots', 'layout'],
       apply: (ctx: typeof runtime.ctx) => {
-        ctx.provide('feature-service', { ok: true })
+        ctx.provide('featureService', { ok: true })
         ctx.slots.register({
           name: 'trt.rows',
           id: 'row-1',
@@ -601,22 +617,22 @@ describe('feature mount and disposal', () => {
     })
     const view = runtime.renderRoot()
     expect(view.getByTestId('row')).toBeTruthy()
-    expect(runtime.ctx.get('feature-service')).toEqual({ ok: true })
+    expect(runtime.ctx.get('featureService')).toEqual({ ok: true })
     expect(runtime.slots.entries('trt.rows')).toHaveLength(1)
 
     await feature.dispose()
     await feature.dispose() // idempotent
     expect(runtime.slots.entries('trt.rows')).toHaveLength(0)
     expect(runtime.slots.spec('trt.rows.hole')).toBeUndefined()
-    expect(runtime.ctx.get('feature-service')).toBeUndefined()
+    expect(runtime.ctx.get('featureService')).toBeUndefined()
     expect(view.queryByTestId('row')).toBeNull()
     await runtime.dispose()
   })
 
   it('mount fails loud on missing services instead of suspending forever', async () => {
     const runtime = await runtimeWithFrame()
-    await expect(runtime.mount({ inject: ['slots', 'absent-service'], apply: () => {} }))
-      .rejects.toThrow(/missing service\(s\) absent-service/)
+    await expect(runtime.mount({ inject: ['slots', 'absentService'], apply: () => {} }))
+      .rejects.toThrow(/missing service\(s\) absentService/)
     await runtime.dispose()
   })
 
@@ -742,12 +758,14 @@ describe('fixture session face', () => {
     const bare = runtime.sessions.behavior('s1')
     expect(() => bare.prompt()).toThrow(/prompt is not stubbed/)
     expect(() => bare.readAttachment({
-      attachmentId: AttachmentId('att-1'), mediaType: 'image/png', bytes: 1, width: 1, height: 1,
+      attachmentId: brandString<AttachmentId>('att-1'), mediaType: 'image/png', bytes: 1, width: 1, height: 1,
     })).toThrow(/readAttachment is not stubbed/)
     expect(() => bare.updateQueue()).toThrow(/updateQueue is not stubbed/)
+    expect(() => bare.resumeQueue()).toThrow(/resumeQueue is not stubbed/)
     expect(() => bare.cancel()).toThrow(/cancel is not stubbed/)
     expect(() => bare.command()).toThrow(/command is not stubbed/)
     expect(() => bare.loadOlder()).toThrow(/loadOlder is not stubbed/)
+    expect(() => bare.consumeOlder()).toThrow('test session "s1": consumeOlder is not stubbed — supply it on the fixture\'s session face')
     expect(() => bare.loadThrough()).toThrow(/loadThrough is not stubbed/)
     expect(() => bare.rename()).toThrow(/rename is not stubbed/)
     const submission = bare.beginSubmission()
@@ -786,6 +804,25 @@ describe('fixture session face', () => {
     expect(view.container.textContent).toContain('todos:1')
     // A never-subscribed key sets without listeners (the empty-notify arm).
     session.projections.set('untouched', 1)
+    await runtime.dispose()
+  })
+
+  it('publishes running status through the real ui-session-status root hook', async () => {
+    const reference = createSnapshotStore<SessionReference | undefined>(undefined)
+    const runtime = await runtimeWithFrame(reference)
+    runtime.slots.register({ name: 'trt.chat' }, (props: SessionStandardProps & GlobalStandardProps) => (
+      <span>running:{props.useSessionStatus(status => String(status.get(props.sessionId)?.running))}</span>
+    ))
+    const view = runtime.renderRoot()
+    await runtime.sessions.add({ id: 's1' })
+    using bound = runtime.sessions.retain('s1' as SessionId)
+    await bound.ready
+    act(() => { reference.set(bound) })
+    expect(view.container.textContent).toContain('running:false')
+
+    act(() => { runtime.remote.emit('api-session/status', ['s1', true]) })
+    expect(view.container.textContent).toContain('running:true')
+    expect(runtime.ctx.uiSession.sessionStatus.getSnapshot().get('s1' as SessionId)?.running).toBe(true)
     await runtime.dispose()
   })
 
@@ -883,6 +920,107 @@ describe('workspaces action face', () => {
     await ws.unarchiveSession('s1' as SessionId)
     expect(ws.list.getSnapshot().archivedSessionIds).toEqual(['s1'])
     await runtime.dispose()
+  })
+
+  it('archives a Workspace\'s unarchived Sessions by default and honors a stub', async () => {
+    const runtime = await SlotTestRuntime.create()
+    const ws = runtime.workspaces
+    await ws.update((draft) => {
+      draft.items = [{ workspaceId: 'w1', path: '/w1', title: 'w1', sessionIds: ['a', 'b', 'c'], createdAt: '0', updatedAt: '0' }] as never
+      draft.archivedSessionIds = ['b'] as never
+      draft.pinnedSessionIds = ['a', 'z'] as never
+    })
+    await expect(ws.archiveAllSessions('w1' as WorkspaceId)).resolves.toEqual(['a', 'c'])
+    expect(ws.list.getSnapshot().archivedSessionIds).toEqual(['b', 'a', 'c'])
+    expect(ws.list.getSnapshot().pinnedSessionIds).toEqual(['z'])
+    await expect(ws.archiveAllSessions('missing' as WorkspaceId)).resolves.toEqual([])
+    ws.stub('archiveAllSessions', () => Promise.resolve(['x' as SessionId]))
+    await expect(ws.archiveAllSessions('w1' as WorkspaceId)).resolves.toEqual(['x'])
+    expect(ws.calls.map(c => c.method)).toEqual(['archiveAllSessions', 'archiveAllSessions', 'archiveAllSessions'])
+    await runtime.dispose()
+  })
+
+  const EPOCH = new Date(0).toISOString()
+  const environmentRow = (id: string, paths: readonly string[]): EnvironmentView => ({
+    environmentId: id as EnvironmentId, resources: dirs(...paths), createdAt: EPOCH, updatedAt: EPOCH,
+  })
+
+  it('feeds the saved environments and replaces the resources of one in that feed by default', async () => {
+    const runtime = await SlotTestRuntime.create()
+    try {
+      const ws = runtime.workspaces
+      expect(ws.environments.getSnapshot()).toEqual([])
+      const shop = environmentRow('env-shop', ['/shop/api', '/shop/docs'])
+      const docs = environmentRow('env-docs', ['/docs'])
+      const listener = vi.fn()
+      const unsubscribe = ws.environments.subscribe(listener)
+      await ws.setEnvironments([shop, docs])
+      expect(ws.environments.getSnapshot()).toEqual([shop, docs])
+      expect(listener).toHaveBeenCalledOnce()
+      unsubscribe()
+
+      const changed = await ws.updateEnvironment(shop.environmentId, dirs('/shop/docs'))
+      expect(changed).toEqual({ ...shop, resources: [{ kind: 'dir', path: '/shop/docs' }] })
+      expect(ws.environments.getSnapshot()).toEqual([changed, docs])
+      await expect(ws.updateEnvironment('env-missing' as EnvironmentId, dirs('/late')))
+        .rejects.toThrow('TestWorkspaces.updateEnvironment: unknown environment env-missing')
+
+      expect(ws.calls).toEqual([
+        { method: 'updateEnvironment', args: ['env-shop', dirs('/shop/docs')] },
+        { method: 'updateEnvironment', args: ['env-missing', dirs('/late')] },
+      ])
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('honors a stub for the resource replacement without changing the environments feed', async () => {
+    const runtime = await SlotTestRuntime.create()
+    try {
+      const ws = runtime.workspaces
+      const environment = environmentRow('env-kept', ['/kept'])
+      await ws.setEnvironments([environment])
+      const stubbedEnvironment = environmentRow('env-stubbed', ['/stubbed'])
+      const updateEnvironment = vi.fn(async () => stubbedEnvironment)
+      ws.stub('updateEnvironment', updateEnvironment)
+
+      await expect(ws.updateEnvironment('env-missing' as EnvironmentId, dirs('/late'))).resolves.toBe(stubbedEnvironment)
+
+      expect(updateEnvironment).toHaveBeenCalledExactlyOnceWith('env-missing', dirs('/late'))
+      expect(ws.environments.getSnapshot()).toEqual([environment])
+      expect(ws.calls).toEqual([{ method: 'updateEnvironment', args: ['env-missing', dirs('/late')] }])
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('records a folder check without answering it, and serves the unavailable folders a test delivers', async () => {
+    const runtime = await SlotTestRuntime.create()
+    try {
+      const ws = runtime.workspaces
+      const listener = vi.fn()
+      const unsubscribe = ws.unavailableDirectories.subscribe(listener)
+      expect([...ws.unavailableDirectories.getSnapshot()]).toEqual([])
+      // The check resolves as answered and leaves the feed to the test.
+      await expect(ws.checkResources(dirs('/shop', '/gone'))).resolves.toBe(true)
+      expect([...ws.unavailableDirectories.getSnapshot()]).toEqual([])
+      expect(listener).not.toHaveBeenCalled()
+      await ws.setUnavailableDirectories(['/gone'])
+      expect([...ws.unavailableDirectories.getSnapshot()]).toEqual(['/gone'])
+      expect(listener).toHaveBeenCalledOnce()
+      unsubscribe()
+
+      const checkResources = vi.fn(async () => false)
+      ws.stub('checkResources', checkResources)
+      await expect(ws.checkResources(dirs('/late'))).resolves.toBe(false)
+      expect(checkResources).toHaveBeenCalledExactlyOnceWith(dirs('/late'))
+      expect(ws.calls).toEqual([
+        { method: 'checkResources', args: [dirs('/shop', '/gone')] },
+        { method: 'checkResources', args: [dirs('/late')] },
+      ])
+    } finally {
+      await runtime.dispose()
+    }
   })
 })
 

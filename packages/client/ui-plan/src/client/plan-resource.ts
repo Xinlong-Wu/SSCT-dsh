@@ -16,7 +16,7 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
   }
 }
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface ResourceProtocolMap {
     /** Immutable Markdown from a logged exit_plan_mode invocation. */
     plan: SubmittedPlan
@@ -31,7 +31,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
  * @param remote - Existing Session history API.
  * @returns a provider whose reads stop after finding the exact invocation.
  */
-export function planResourceProvider(remote: Pick<Context['remote']['session'], 'events' | 'page'>): ResourceProvider<'plan'> {
+export function planResourceProvider(remote: Pick<Context['remote']['session'], 'events'>): ResourceProvider<'plan'> {
   return {
     protocol: 'plan',
     async *open(address, { signal }): AsyncIterable<RemoteResult<SubmittedPlan>> {
@@ -44,12 +44,11 @@ export function planResourceProvider(remote: Pick<Context['remote']['session'], 
       }
       const sessionAddress = target.session
       try {
-        // One page fixes the cut the later pages page back from.
         const first = await remote.events({ address: sessionAddress }, signal)
         if (aborted()) return
         if (!first.ok) { yield { ok: false, error: first.error }; return }
         const throughSeq = first.value.cursor
-        let page = { records: first.value.records, hasMore: first.value.hasMore }
+        let page = first.value
         while (true) {
           for (const entry of page.records) {
             const plan = submittedPlan(entry.event)
@@ -60,7 +59,7 @@ export function planResourceProvider(remote: Pick<Context['remote']['session'], 
           }
           const beforeSeq = page.records[0]?.event.seq
           if (!page.hasMore || beforeSeq === undefined) break
-          const next = await remote.page({ address: sessionAddress, throughSeq, beforeSeq }, signal)
+          const next = await remote.events({ address: sessionAddress, throughSeq, beforeSeq }, signal)
           if (aborted()) return
           if (!next.ok) { yield next; return }
           page = next.value

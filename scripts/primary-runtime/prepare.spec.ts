@@ -5,12 +5,20 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { zipSync } from 'fflate'
 import { expect, it } from 'vitest'
-import { downloadPrimaryRuntimeAsset, prepareOfficeSkillAssets, primaryRuntimePayloadDigest, prunePnpmForeignNativePackages, smokePrimaryRuntime, unpackPrimaryRuntimeWheel } from './prepare.ts'
+import { downloadPrimaryRuntimeAsset, primaryRuntimePayloadDigest, prunePnpmForeignNativePackages, smokePrimaryRuntime, unpackPrimaryRuntimeWheel } from './prepare.ts'
 import lock from './lock.json' with { type: 'json' }
 
-it('covers every SDK wheel target with the shared interpreter lock', () => {
+it('locks every SDK wheel target and the Desktop-only Windows ARM64 runtime', () => {
   const platforms = JSON.parse(readFileSync(new URL('../../python/sdk-runtime/platforms.json', import.meta.url), 'utf8')) as Record<string, unknown>
-  expect(Object.keys(lock.targets).sort()).toEqual(Object.keys(platforms).map(target => target.replace('macos-', 'mac-')).sort())
+  const sdk = Object.keys(platforms).map(target => target.replace('macos-', 'mac-'))
+  expect(Object.keys(lock.targets).sort()).toEqual([...sdk, 'win-arm64'].sort())
+})
+
+it('selects Windows ARM64 builds of Node, Python and native wheels', () => {
+  const runtime = lock.targets['win-arm64']
+  expect(runtime.nodeArchive).toBe('win-arm64.zip')
+  expect(runtime.pythonTarget).toBe('aarch64-pc-windows-msvc')
+  for (const wheel of runtime.wheels) expect(wheel.url).toMatch(/-win_arm64\.whl$/u)
 })
 
 const libraryWheel = Buffer.from('UEsDBAoAAAAAAASeLl0sYMPjDAAAAAwAAAAJAAAAc2FtcGxlLnB5c2FtcGxlID0gNDIKUEsBAh4DCgAAAAAABJ4uXSxgw+MMAAAADAAAAAkAAAAAAAAAAQAAAKSBAAAAAHNhbXBsZS5weVBLBQYAAAAAAQABADcAAAAzAAAAAAA=', 'base64')
@@ -132,26 +140,6 @@ it('rejects library files requiring an unsupported installation scheme', async (
   }
 })
 
-it('copies complete Office resources outside the application archive and removes obsolete assets', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'desktop-office-assets-'))
-  try {
-    const source = join(root, 'package', 'assets')
-    const destination = join(root, 'Contents', 'Resources', 'runtime', 'office-skills')
-    await mkdir(source, { recursive: true })
-    for (const name of ['office-docx', 'office-pptx', 'office-xlsx']) {
-      await mkdir(join(source, name))
-      await writeFile(join(source, name, 'SKILL.md'), `# ${name}\n`)
-    }
-    await prepareOfficeSkillAssets(source, destination)
-    await writeFile(join(destination, 'obsolete.py'), 'old helper')
-    await prepareOfficeSkillAssets(source, destination)
-    for (const name of ['office-docx', 'office-pptx', 'office-xlsx']) {
-      expect(await readFile(join(destination, name, 'SKILL.md'), 'utf8')).toBe(`# ${name}\n`)
-    }
-    await expect(readFile(join(destination, 'obsolete.py'))).rejects.toMatchObject({ code: 'ENOENT' })
-  } finally { await rm(root, { recursive: true, force: true }) }
-})
-
 it('gives Python-only payloads a distinct identity', () => {
   expect(primaryRuntimePayloadDigest('linux-x64', lock, undefined)).not.toBe(primaryRuntimePayloadDigest('linux-x64', lock, '11.7.0'))
 })
@@ -171,6 +159,7 @@ it('keeps carrier pnpm versions aligned with the shared payload build', () => {
 it.each([
   ['darwin', 'arm64', ['reflink', 'reflink-darwin-arm64'], ['.bin', '@reflink', 'any-cpu', 'not-windows', 'semver']],
   ['darwin', 'x64', ['reflink', 'reflink-darwin-x64'], ['.bin', '@reflink', 'any-cpu', 'not-windows', 'semver']],
+  ['win32', 'arm64', ['reflink', 'reflink-win32-arm64-msvc'], ['.bin', '@reflink', 'any-cpu', 'not-darwin', 'semver']],
   ['win32', 'x64', ['reflink', 'reflink-win32-x64-msvc'], ['.bin', '@reflink', 'any-cpu', 'not-darwin', 'semver']],
 ] as const)('keeps only pnpm-bundled packages that %s/%s admits', async (platform, arch, reflink, top) => {
   const root = await mkdtemp(join(tmpdir(), 'primary-pnpm-natives-'))
@@ -180,6 +169,7 @@ it.each([
       'semver': {}, '@reflink/reflink': {}, 'any-cpu': { cpu: ['any'] },
       '@reflink/reflink-darwin-arm64': { os: ['darwin'], cpu: ['arm64'] },
       '@reflink/reflink-darwin-x64': { os: ['darwin'], cpu: ['x64'] },
+      '@reflink/reflink-win32-arm64-msvc': { os: ['win32'], cpu: ['arm64'] },
       '@reflink/reflink-win32-x64-msvc': { os: ['win32'], cpu: ['x64'] },
       'not-windows': { os: ['!win32'] },
       'not-darwin': { os: ['!darwin'] },

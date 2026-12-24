@@ -3,8 +3,8 @@
   - navigation:
     - button "通用设置"
     - button "模型"
-    - button "内置插件"
     - button "Agent 预设"
+    - button "远程连接"
   - button "打开配置文件"
   - button "关闭"
   - heading "模型" [level=2]
@@ -48,6 +48,7 @@
       - option "qwen-token-plan"
       - option "qwen-token-plan-cn"
       - option "qwen-token-plan-individual"
+      - option "qwen-token-plan-individual-cn"
       - option "radius"
       - option "together"
       - option "vercel-ai-gateway"
@@ -63,6 +64,18 @@
     - textbox "API 密钥":
       - /placeholder: 留空使用环境认证（MINIMAX_CN_API_KEY）
     - paragraph: 未检测到环境变量。请填写 API 密钥，或设置环境变量 MINIMAX_CN_API_KEY。
-    - group: 自定义设置
+    - region "模型":
+      - button "模型" [expanded]
+      - button "获取可用模型"
+      - paragraph: 正在使用内置目录的全部模型；挑选或添加模型后，只提供列表中的模型
+      - button "添加模型"
+    - region "高级设置":
+      - button "高级设置"
     - button "取消"
     - button "保存"
+  - region "辅助模型":
+    - heading "辅助模型" [level=3]
+    - paragraph: 辅助模型用于生成会话标题、自动审查等任务。你可以在对应插件的设置里为某项任务单独选模型。
+    - text: 默认辅助模型
+    - button "默认辅助模型": 自动
+    - button "默认辅助模型 · 推理等级" [disabled]: 默认

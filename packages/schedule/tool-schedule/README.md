@@ -33,7 +33,7 @@ Choose it for any preset whose agents need to schedule future work, and load `@d
 
 ### User authorization
 
-One shared `tool:schedule` system-prompt section requires explicit user authorization to create or modify tasks. Prior explicit authorization for the running scheduled task remains valid, such as pausing that task after a monitored PR merges.
+One shared `tool:schedule` system-prompt section, shown while `schedule_create` or `schedule_edit` is available, requires explicit user authorization to create or modify tasks. Prior explicit authorization for the running scheduled task remains valid, such as pausing that task after a monitored PR merges.
 
 ### The four tools
 
@@ -42,7 +42,7 @@ One shared `tool:schedule` system-prompt section requires explicit user authoriz
 - `schedule_view(id)` — Read one task by id. An unknown id returns `{ id, code: 'schedule_not_found' }`.
 - `schedule_edit(id, action, ...)` — An `update` changes at least one of `title`, `prompt`, `rrule`, `target`, and `active`; `active: false` pauses the task and `active: true` resumes it. Resume needs a future occurrence; supply a new `rrule` if the old rule is exhausted. With `expectedUpdatedAt`, an update or delete of a task that changed after that read returns `schedule_conflict` and changes nothing. A `delete` accepts no patch field and removes the task with its saved deliveries.
 
-`target` selects the Session that receives each delivery: `this_session` delivers to the calling Session, `new_once` creates one Session at the first delivery and reuses it, and `new` creates a Session for every delivery. Omit it on edit to preserve the destination and settings. Supplying it replaces the destination; `new_once` reserves a different Session, and either creating target captures the editor's working directory and composed preset.
+`target` selects the Session that receives each delivery: `this_session` delivers to the calling Session, `new_once` creates one Session at the first delivery and reuses it, and `new` creates a Session for every delivery. Omit it on edit to preserve the destination and settings. Supplying it replaces the destination; `new_once` reserves a different Session, and either creating target captures the editor's composed preset and its Workspace, returned as `target.create.workspaceId`, or the editor's starting directory as `target.create.cwd` when the editor belongs to no Workspace.
 
 ### Minimal configuration
 
@@ -60,7 +60,7 @@ The package declares no `Config` fields. It injects `ctx.tools` and `ctx.systemP
 <details>
 <summary>Implementation internals — click to expand</summary>
 
-The plugin registers four `defineTool` definitions and one `tool:schedule` system-prompt section in the scope that resolves `ctx.schedule`, so a preset mount decides visibility and Cordis effect ownership disposes them with the mount. The section is empty when neither `schedule_create` nor `schedule_edit` is visible through `ctx.tools.get()` in the requesting scope, including delegated scopes whose preset filters those tools. This lookup works for both Native and PTC presentation. Execution reads `exec.agent` for the acting Session. The delegation-depth guard runs first and the argument checks of `schedule_edit` run next, both before the service call. A `ScheduleInputError` keeps its code when the output schema of the tool declares that code, and every other failure becomes `internal_error`, so storage details never reach the model. Model content is the canonical JSON of the returned value, and the Host service owns persistence, scheduling, Session restoration, and delivery.
+The plugin registers four `defineTool` definitions in the scope that resolves `ctx.schedule`, with the `tool:schedule` system-prompt section as the `guidance` of `schedule_create` and `schedule_edit`, so a preset mount decides visibility and Cordis effect ownership disposes them with the mount. The section renders while the scope can call either tool, under both Native and PTC roots; a restriction that hides both removes it. Execution reads `exec.agent` for the acting Session. The delegation-depth guard runs first and the argument checks of `schedule_edit` run next, both before the service call. A `ScheduleInputError` keeps its code when the output schema of the tool declares that code, and every other failure becomes `internal_error`, so storage details never reach the model. Model content is the canonical JSON of the returned value, and the Host service owns persistence, scheduling, Session restoration, and delivery.
 
 ### Source map
 
@@ -90,7 +90,7 @@ The plugin registers four `defineTool` definitions and one `tool:schedule` syste
 
 #### What the model sees
 
-One `tool:schedule` section when `schedule_create` or `schedule_edit` is visible in the calling Agent's scope. Tool descriptions retain their operation-specific guidance without repeating this policy. A `complete: true` system-prompt override replaces ordinary sections, including this one.
+One `tool:schedule` section while the Agent can call `schedule_create` or `schedule_edit`; a scope that restricts both does not receive it. Tool descriptions retain their operation-specific guidance without repeating this policy. A `complete: true` system-prompt override replaces ordinary sections, including this one.
 
 ##### Task authorization
 

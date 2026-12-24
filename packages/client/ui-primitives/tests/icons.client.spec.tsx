@@ -1,15 +1,15 @@
 // @vitest-environment jsdom
 import { cleanup, render } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
-import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
+import * as primitives from '@deepseek-ai/dsh-client-ui-primitives/client'
 import {
   IconAlarmClockOutlineRegular, IconApiOutlineRegular, IconArchiveOutlineRegular, IconFolderCloseRegular,
   IconAppsAddOutlineMedium, IconGoalOutlineRegular, IconSendOutlineRegular,
-} from '@deepseek-ai/dsh-client-ui-primitives'
-import { ICON_ARTWORK, type IconGlyph, type IconWeight } from '../src/icons/artwork.ts'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { ICON_ARTWORK, type IconGlyph, type IconWeight } from '../src/client/icons/artwork.ts'
 import {
   BrowseOutlineArtwork, ChatLinesOutlineArtwork, CodeBracketsArtwork, FolderCloseArtwork, GlobeOutlineArtwork,
-} from '../src/icons/shared-artwork.tsx'
+} from '../src/client/icons/shared-artwork.tsx'
 
 afterEach(cleanup)
 
@@ -40,9 +40,50 @@ describe('product icon set', () => {
     expect(medium.sort()).toEqual(regular.sort())
     expect(iconNames).toEqual(expect.arrayContaining([
       'IconMicrophoneOutlineRegular',
+      'IconRemoteConnectionOutlineRegular',
       'IconPlanOutlineRegular', 'IconCompactOutlineRegular', 'IconShieldOutlineRegular', 'IconDeliverDocRegular',
       'IconWarningTriangleOutlineRegular', 'IconCompareSplitOutlineRegular', 'IconCloseCircleFillRegular',
+      'IconEyeOutlineRegular', 'IconEyeOffOutlineRegular', 'IconTerminalOutlineRegular', 'IconAgentsOutlineRegular',
     ]))
+  })
+
+  it('draws the package-add outline from the supplied contours in both product weights', () => {
+    for (const weight of ['regular', 'medium'] as const) {
+      const svg = artwork('package-add-outline', weight)
+      expect(svg.documentElement.getAttribute('viewBox')).toBe('-1 -1 26 26')
+      expect(svg.documentElement.getAttribute('stroke')).toBe('currentColor')
+      const paths = [...svg.querySelectorAll('path')]
+      expect(paths).toHaveLength(6)
+      expect(paths.slice(0, 3).map(path => path.getAttribute('d'))).toEqual(['M12 22V12', 'M16 17h6', 'M19 14v6'])
+      expect(paths.every(path => path.getAttribute('vector-effect') === 'non-scaling-stroke')).toBe(true)
+    }
+    const { container } = render(<primitives.IconPackageAddOutlineMedium size={16} />)
+    expect(container.querySelector('svg')?.getAttribute('data-icon')).toBe('dsw-icon-package-add-outline-medium')
+  })
+
+  it('narrows the upgrade arrow without changing its bar or fixed stroke', () => {
+    for (const weight of ['regular', 'medium'] as const) {
+      const paths = [...artwork('arrow-big-up-outline', weight).querySelectorAll('path')]
+      expect(paths.map(path => path.getAttribute('d'))).toEqual([
+        'M5.707 10.5V8.5H2.65L8 2.5L13.35 8.5H10.293V10.5H5.707Z',
+        'M5.8 13.5H10.2',
+      ])
+      expect(paths.every(path => path.getAttribute('vector-effect') === 'non-scaling-stroke')).toBe(true)
+    }
+  })
+
+  it('preserves the supplied enable contours with a scaling rim in both weights', () => {
+    for (const weight of ['regular', 'medium'] as const) {
+      const svg = artwork('enable-fill', weight)
+      expect(svg.documentElement.getAttribute('viewBox')).toBe('1.5 1.5 21 21')
+      expect(svg.documentElement.getAttribute('stroke')).toBe('currentColor')
+      expect(svg.documentElement.getAttribute('stroke-width')).toBe('0.8')
+      const paths = [...svg.querySelectorAll('path')]
+      expect(paths).toHaveLength(3)
+      expect(paths.every(path => path.getAttribute('fill') === 'currentColor')).toBe(true)
+      expect(paths.every(path => !path.hasAttribute('transform') && !path.hasAttribute('vector-effect'))).toBe(true)
+    }
+    expect(artwork('enable-fill', 'regular').documentElement.outerHTML).toBe(artwork('enable-fill', 'medium').documentElement.outerHTML)
   })
 
   it('draws the circled close as one currentColor knockout path in both weights', () => {
@@ -56,6 +97,18 @@ describe('product icon set', () => {
       expect(paths[0]!.getAttribute('stroke')).toBeNull()
     }
     expect(render(<primitives.IconCloseCircleFillRegular />).container.querySelector('svg')!.getAttribute('width')).toBe('16')
+  })
+
+  it('draws the open eye as an outline with a pupil and the closed eye with a slash through the same contour', () => {
+    for (const weight of ['regular', 'medium'] as const) {
+      const eye = artwork('eye-outline', weight)
+      expect(eye.documentElement.getAttribute('viewBox')).toBe('0 0 16 16')
+      expect(eye.querySelector('circle')?.getAttribute('r')).toBe('2.25')
+      const off = artwork('eye-off-outline', weight)
+      expect(off.querySelector('circle')).toBeNull()
+      expect(off.querySelector('path')?.getAttribute('d')).toBe('M2.25 2.25L13.75 13.75')
+      for (const doc of [eye, off]) expect([...doc.querySelectorAll('path, circle')].every(node => node.getAttribute('fill') === null)).toBe(true)
+    }
   })
 
   it.each([
@@ -81,10 +134,11 @@ describe('product icon set', () => {
     expect(svg.getAttribute('viewBox')).toBe('0 0 16 16')
     expect(svg.getAttribute('fill')).toBe('none')
     expect(svg.getAttribute('stroke-width')).toBe(String(stroke))
-    expect(svg.querySelector('[transform], [vector-effect], [stroke-width]')).toBeNull()
+    expect(svg.querySelector('[transform], [stroke-width]')).toBeNull()
     expect(svg.hasAttribute('transform')).toBe(false)
     expect(svg.hasAttribute('vector-effect')).toBe(false)
     expect(paths.every(path => path.getAttribute('stroke') === 'currentColor')).toBe(true)
+    expect(paths.every(path => path.getAttribute('vector-effect') === 'non-scaling-stroke')).toBe(true)
     expect(primitives.ICON_SYMBOLS[`dsw-icon-users-outline-${weight}`])
       .toBe(ICON_ARTWORK['users-outline'].svg(stroke))
     const view = render(<Icon />)
@@ -113,10 +167,11 @@ describe('product icon set', () => {
     expect(svg.getAttribute('stroke-width')).toBe(String(stroke))
     expect(svg.getAttribute('stroke-linecap')).toBe('round')
     expect(svg.getAttribute('stroke-linejoin')).toBe('round')
-    expect(svg.querySelector('[transform], [vector-effect], [stroke-width], [stroke-linecap], [stroke-linejoin]')).toBeNull()
+    expect(svg.querySelector('[transform], [stroke-width], [stroke-linecap], [stroke-linejoin]')).toBeNull()
     expect(svg.hasAttribute('transform')).toBe(false)
     expect(svg.hasAttribute('vector-effect')).toBe(false)
     expect(paths.every(path => path.getAttribute('stroke') === 'currentColor')).toBe(true)
+    expect(paths.every(path => path.getAttribute('vector-effect') === 'non-scaling-stroke')).toBe(true)
     expect(primitives.ICON_SYMBOLS[`dsw-icon-layers-outline-${weight}`])
       .toBe(ICON_ARTWORK['layers-outline'].svg(stroke))
     const view = render(<Icon />)
@@ -125,6 +180,27 @@ describe('product icon set', () => {
     view.rerender(<Icon size={14} />)
     expect([rendered.getAttribute('width'), rendered.getAttribute('height')]).toEqual(['14', '14'])
     expect(rendered.querySelector('use')?.getAttribute('href')).toBe(`#dsw-icon-layers-outline-${weight}`)
+  })
+
+  it('draws the quote-outline glyph with opening quotation marks beside two short lines and above two full-width lines', () => {
+    for (const [weight, stroke] of [['regular', primitives.ICON_REGULAR_STROKE], ['medium', primitives.ICON_MEDIUM_STROKE]] as const) {
+      const svg = artwork('quote-outline', weight).documentElement
+      expect(svg.getAttribute('viewBox')).toBe('0 0 16 16')
+      expect(svg.getAttribute('stroke-width')).toBe(String(stroke))
+      expect(svg.getAttribute('stroke-linecap')).toBe('round')
+      const paths = [...svg.querySelectorAll('path')]
+      const filled = paths.filter(path => path.getAttribute('fill') === 'currentColor')
+      const stroked = paths.filter(path => path.getAttribute('stroke') === 'currentColor')
+      expect(filled).toHaveLength(2)
+      expect(stroked).toHaveLength(6)
+      expect(stroked.every(path => path.getAttribute('vector-effect') === 'non-scaling-stroke')).toBe(true)
+      expect(stroked.slice(-4).map(path => path.getAttribute('d'))).toEqual([
+        'M10.5 3H14',
+        'M10.5 6.5H14',
+        'M2.5 10H14',
+        'M2.5 13.5H14',
+      ])
+    }
   })
 
   it('exports the shield contour and regular stroke for composite glyphs', () => {

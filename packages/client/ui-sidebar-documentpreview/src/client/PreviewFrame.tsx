@@ -1,20 +1,14 @@
 /**
- * The text preview's layout: an optional banner, the path header, and the
- * content row, with the workspace navigator Factories in fixed positions.
- *
- * Every preview state renders this one Component, so the navigator, its
- * header toggle, and the file handoff keep their DOM nodes, focus, and scroll position while the
- * preview moves between unsupported, loading, and text. The two Factory
- * positions are memoized Components whose props are only the tab hook and
- * `renderFactorySlot`; a preview-only update, such as a recorded scroll,
- * does not re-render them.
+ * Keep navigator factories mounted across preview states so loading and errors preserve focus and scroll
+ * position. Preview-only updates must leave their props stable.
+ * @see [Navigation](../../README.md#navigation)
  */
 import { memo, useCallback } from 'react'
 import type { ReactNode } from 'react'
-import type { PropsRenderFactories, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsRenderFactories, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-files/client'
 import type { ContextMenuTriggerProps } from '@deepseek-ai/dsh-client-ui-context-menu/client'
-import { PathLabel } from '@deepseek-ai/dsh-client-ui-primitives'
+import { PathLabel } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import css from './TextPreview.module.css'
 
 /** The inputs both navigator Factory positions render from. */
@@ -70,7 +64,7 @@ export function PreviewFrame({
       <div className={css.header}>
         <PathLabel path={path} className={css.path} data-textpreview-path {...pathTrigger} />
         {tools}
-        {handoff}
+        <div className={css.externalActions}>{handoff}</div>
         <NavigatorToggleSeat useTabInfo={useTabInfo} renderFactorySlot={renderFactorySlot} />
       </div>
       <div className={css.content} data-textpreview-content>

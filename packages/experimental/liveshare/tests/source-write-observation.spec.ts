@@ -6,6 +6,7 @@
  * cases are the policy's own answers rather than this host's substitute for them.
  */
 
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import {
   existsSync,
   mkdirSync,
@@ -19,12 +20,13 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService, createUnpublishedSession, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import { createScope, type Scope } from '@deepseek-ai/dsh-scope'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { type ToolExecutionToken, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
@@ -37,7 +39,7 @@ import {
 } from '../src/host/fork-enforcement.ts'
 import type { ForkToolExecution } from '../src/host/fork-tool-guard.ts'
 import { executeOneTool } from './tool-call.ts'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 
 const testToolSignal = new AbortController().signal
 const session = 'session-shared'
@@ -64,9 +66,9 @@ function describeTool(execution: ForkToolExecution) {
 }
 
 /** A session-scoped Agent stand-in the real tool runtime can drive without an AgentLoop. */
-function standInAgent(id: SessionId, cwd: string): Omit<Agent, 'ctx'> {
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION, id, createdAt: 0, cwd, isSeeded: false,
+async function standInAgent(id: SessionId, cwd: string): Promise<Omit<Agent, 'ctx'>> {
+  const session = await createUnpublishedSession(ctx, {
+    id, seed: [], header: { version: SESSION_FORMAT_VERSION, id, createdAt: 0, cwd, isSeeded: false },
   })
   const unsupported = (): never => { throw new Error('this test Agent does not support Inbox mutations') }
   return {
@@ -81,6 +83,7 @@ function standInAgent(id: SessionId, cwd: string): Omit<Agent, 'ctx'> {
     status: 'idle',
     send: () => {},
     followup: () => {},
+    wake: () => {},
     steer: () => {},
     inject: () => {},
     cancel: () => {},
@@ -99,14 +102,16 @@ beforeEach(async () => {
 
   ctx = new Context()
   provideWorkingDirectoryFixture(ctx, root)
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(LocalFileSystem, { cwd: root })
   await ctx.plugin(FsPolicy)
   await ctx.plugin(ToolFs)
 
-  const key = standInAgent(SessionId(session), root)
+  const key = await standInAgent(brandString<SessionId>(session), root)
   let minted: Scope | undefined
   await ctx.plugin(Object.assign(
     (inner: Context) => { minted = createScope(inner, key) },
@@ -117,7 +122,7 @@ beforeEach(async () => {
   scopeKey = key
   shared = Object.assign(key, { ctx: scope.ctx })
   access = await install(ctx.fs)
-  expect(access.readConfined).toBe(true)
+  expect(access.tier).toBe('write')
 })
 
 /** Install the source-session access layer over one filesystem view of the shared Session. */
@@ -130,7 +135,6 @@ async function install(over: ForkEnforcementFs): Promise<SourceSessionAccessInst
     cwd: root,
     resolvePolicy: () => ({ mode: 'workspace-write', workspaceRoot: root, sessionId: shared.session.id }),
     fs: over,
-    tools: ctx.tools,
     describe: describeTool,
     write: { mayWrite: () => true },
   })
@@ -151,7 +155,7 @@ function call(name: string, args: unknown) {
   calls += 1
   return executeOneTool(ctx, {
     signal: testToolSignal,
-    callId: ToolCallId(`observe-${String(calls)}`),
+    callId: brandString<ToolCallId>(`observe-${String(calls)}`),
     name,
     arguments: args,
     agent: shared,
@@ -185,7 +189,7 @@ describe('bounded write under the observation policy', () => {
   it('confines a turn of the owner while the layer is installed', async () => {
     // The sandbox belongs to the Session, so a turn no viewer started reads and writes through the same
     // bounded path. Disposing the layer is what restores the deployment's own tools.
-    expect(access?.readConfined).toBe(true)
+    expect(access?.tier).toBe('write')
     const path = join(root, 'file.txt')
     const outside = join(dirname(root), 'owner-outside.txt')
 
@@ -297,7 +301,7 @@ describe('bounded write under the observation policy', () => {
   it('refuses an outside target with an error identified by the FS_SANDBOX_DENIED code', async () => {
     const outside = join(dirname(root), 'outside.txt')
     writeFileSync(outside, 'owner\n')
-    const callId = ToolCallId('observe-direct')
+    const callId = brandString<ToolCallId>('observe-direct')
     const run = (name: string, args: Record<string, string>): Promise<unknown> => {
       const replacement = scope.ctx.tools.get(name, scopeKey)
       if (replacement === undefined) throw new Error(`the shared Session has no ${name} tool`)

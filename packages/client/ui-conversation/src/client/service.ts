@@ -20,12 +20,12 @@ import type {} from '@deepseek-ai/dsh-client-file-upload/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { FileAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
+import type { ObservableSnapshot, SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type {
   ComposerAttachment, ComposerFileAttachment, ComposerImageAttachment, DraftFileUpload,
 } from './contract/slots.ts'
 import type { QueueAction } from '@deepseek-ai/dsh-api-session-controller/types'
-import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
+import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import type { ComposerBlocks } from './contract/composer-blocks.ts'
 import type {
   DraftAttachmentId, DraftAttachmentSerializationResult, SessionInputResolver, SubmitAttachment, SubmitOutcome,
@@ -58,6 +58,12 @@ export interface IConversation {
    * @returns completion; converged QueueDock races resolve, while other failures reject.
    */
   updateQueue(itemId: MessageId, action: QueueAction): Promise<void>
+  /**
+   * Wake an idle Agent to consume its already-pending queued messages in original
+   * order without inserting a new prompt.
+   * @returns completion; failures reject with the Session RemoteError.
+   */
+  resumeQueue(): Promise<void>
   /**
    * Cancel the scoped session's in-flight turn while preserving its pending Queue.
    * @returns completion; failures reject as in send.
@@ -149,6 +155,9 @@ export class UnsupportedImageMediaTypeError extends Error {
   }
 }
 
+/** Upload concurrency while the Host sends no limit; the value the Client used before the field moved to the Host. */
+const ABSENT_UPLOAD_LIMIT = 2
+
 /** Scope-addressed conversation service (root singleton, provided as `conversation`). */
 export class ConversationController extends Service implements IConversation {
   /** The per-session input machine registry (SessionInputResolver face). */
@@ -168,7 +177,7 @@ export class ConversationController extends Service implements IConversation {
     readonly settle: () => void
   }> = []
   private activeFileUploads = 0
-  private readonly maxConcurrentFileUploads: number
+  private readonly maxConcurrentFileUploads: ObservableSnapshot<number | undefined>
 
   /**
    * @param ctx - owning root context (the plugin apply context; the service
@@ -180,12 +189,14 @@ export class ConversationController extends Service implements IConversation {
   constructor(ctx: Context, config: {
     input: SessionInputResolver
     blocks: ComposerBlocks
-    maxConcurrentFileUploads: number
+    /** Live upload concurrency limit, absent until the Host sends one; a raised limit starts queued uploads at once. */
+    maxConcurrentFileUploads: ObservableSnapshot<number | undefined>
   }) {
     super(ctx, 'conversation')
     this.input = config.input
     this.blocks = config.blocks
     this.maxConcurrentFileUploads = config.maxConcurrentFileUploads
+    ctx.effect(() => config.maxConcurrentFileUploads.subscribe(() => { this.pumpFileUploads() }), 'conversation: upload concurrency')
     ctx.effect(() => async () => {
       const operations = [...this.fileUploadOperations.values()]
       for (const operation of operations) operation.controller.abort()
@@ -442,7 +453,7 @@ export class ConversationController extends Service implements IConversation {
 
   /** Start queued upload Workers until the configured concurrency is occupied. */
   private pumpFileUploads(): void {
-    while (this.activeFileUploads < this.maxConcurrentFileUploads) {
+    while (this.activeFileUploads < (this.maxConcurrentFileUploads.getSnapshot() ?? ABSENT_UPLOAD_LIMIT)) {
       const task = this.fileUploadQueue.shift()
       if (task === undefined) return
       this.activeFileUploads += 1
@@ -545,6 +556,13 @@ export class ConversationController extends Service implements IConversation {
     }
   }
 
+  /** Wake an idle Agent to consume already-pending queued messages in original order. */
+  async resumeQueue(): Promise<void> {
+    const session = this.scopedSession('resumeQueue')
+    const result = await session.resumeQueue()
+    if (!result.ok) throw result.error
+  }
+
   /** Cancel the scoped session's in-flight turn while preserving Queue (failures land in promptError and reject, as in send). */
   async cancel(): Promise<void> {
     const session = this.scopedSession('cancel')
@@ -634,13 +652,16 @@ function imageMediaType(value: string): ImageMediaType {
   }
 }
 
+/** Raster image MIME types accepted by draft image intake. */
+export const IMAGE_MEDIA_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const
+
 /**
  * Whether a browser-declared MIME selects the image draft path (all other files upload verbatim).
  * @param value - the browser's declared MIME type.
  * @returns whether the file is an accepted raster image.
  */
 export function isImageMediaType(value: string): boolean {
-  return value === 'image/png' || value === 'image/jpeg' || value === 'image/webp' || value === 'image/gif'
+  return (IMAGE_MEDIA_TYPES as readonly string[]).includes(value)
 }
 
 function revokePreview(url: string): void {

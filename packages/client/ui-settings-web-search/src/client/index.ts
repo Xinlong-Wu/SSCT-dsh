@@ -29,7 +29,7 @@ export type {
 } from './web-search-card-controller.ts'
 export type { WebSearchSettingsLocaleKey } from './locales.ts'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** Web search and fetch settings page copy. */
     'settings.webSearch': WebSearchSettingsLocaleKey
@@ -40,7 +40,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 export const NS = 'settings.webSearch'
 
 /** Required services (cordis fiber inject). */
-export const inject = ['slots', 'locale', 'remote', 'remote.credentials', 'remote.web', 'configForms']
+export const inject = ['slots', 'locale', 'remote', 'remote:credentials', 'remote:web', 'configForms']
 
 /**
  * Mount the web search and fetch settings page while the Host serves the `web` namespace.

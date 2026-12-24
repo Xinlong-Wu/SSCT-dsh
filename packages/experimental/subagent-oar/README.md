@@ -104,7 +104,7 @@ The example mounts two instances of the same provider and the [external delegati
 
 The dependency patch applies environment overrides to native installation probes. It permits Claude's explicit `--permission-mode` and suppresses OAR's forced permission bypass when that argument is present. The example passes `--permission-mode dontAsk --permission-prompts none`. Codex receives `-c sandbox_mode="workspace-write"`. OAR sets Codex approval policy to `never`. Neither path forwards native approval requests to a DSH interaction UI. Codex startup failure stops app-server and waits for its exit, including a response without a thread id.
 
-Only root assistant text contributes to the answer. When OAR supplies message ids, the last nonempty message is selected; otherwise root text is concatenated. Native reasoning, tool events, and transcript history do not enter the parent Session. Native history follows the selected runtime's own persistence behavior. Provider errors retain native causes for local debugging; default logs emit only safe stage and category summaries because native causes can contain credentials.
+Only root assistant text contributes to the answer. When OAR supplies message ids, the last nonempty message is selected; otherwise root text is concatenated. Native reasoning, tool events, and transcript history do not enter the parent Session. Native history follows the selected runtime's own persistence behavior. Provider errors retain native causes for local debugging; default logs emit only safe stage and category summaries because native causes can contain credentials. Provider failures throw `OarFailure` with a closed `code`: `OAR_INVALID_TASK` for an empty or non-text task, `OAR_RUNTIME_UNAVAILABLE` for a missing, unsupported, or unprobeable runtime, `OAR_START_FAILED` for session startup, and `OAR_DISPOSE_FAILED` for session disposal; `OAR_TURN_FAILED` and `OAR_ABORT_FAILED` classify turn and interruption failures reported to the observer. Cancellation before the run starts rejects with a `DOMException` named `AbortError`, which the tool registry records as `ABORTED`.
 
 </details>
 
@@ -161,7 +161,7 @@ Provider results append through the shared subagent service. The [consumer](../t
 - **Unattended permissions:** native permission modes apply without a DSH approval UI. Claude needs a CLI version that supports `--permission-prompts none`; the provider does not expose a tool-restriction feature. OAR records unexpected Codex approval or user-input requests without answering them. If the runtime waits, cancel the task or configure `timeoutMs`.
 - **Startup cancellation:** OAR does not expose immediate cancellation while a session is opening. Cancellation waits for that operation and disposes a late session; an explicitly configured `timeoutMs` starts only after opening succeeds.
 - **Process and history ownership:** OAR handles native processes, and native runtimes can retain transcripts. DSH does not apply its subprocess sandbox or managed descendant cleanup to those processes.
-- **One-shot text:** no continuation, resume, structured output, progress stream, or side-effect rollback is provided. Native changes made before cancellation remain in place.
+- **One-shot text:** no continuation, resume, progress stream, or side-effect rollback is provided. Native changes made before cancellation remain in place.
 
 <a id="dev-note"></a>
 ### Dev Note

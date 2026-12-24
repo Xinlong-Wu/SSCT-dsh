@@ -3,7 +3,7 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import { describe, expect, it, vi, type Mock } from 'vitest'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { UiConversation } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import { resolveSlotLabel, type HostObservable, type StoredEntry } from '@deepseek-ai/dsh-client-ui-slots'
+import { resolveSlotLabel, type HostObservable, type StoredEntry } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { StaticRemoteAccess, stubConfigForm } from '@deepseek-ai/dsh-client-test-runtime'
 import { apply as applyLocale, inject as localeInject } from '@deepseek-ai/dsh-client-locale/client'
 import { apply, inject } from '../src/client/index.ts'
@@ -102,7 +102,7 @@ async function baseContext(
   // provide one: the second registration is rejected as a duplicate at <root>.
   new RemoteStub(ctx, remote.$on)
   await ctx.plugin({ apply(provider: Context) {
-    provider.provide('remote.schedule', (remote.schedule ?? {}) as never)
+    provider.provide('remote:schedule', (remote.schedule ?? {}) as never)
   } }).await()
   ctx.provide('uiWorkspace', { openSession: vi.fn(), startSession: vi.fn() } as never)
   ctx.provide('sidebarRightTabs', { register: sidebar.register } as never)
@@ -205,7 +205,7 @@ describe('ui-schedule browser half', () => {
 
   it('declares only the services used by registration', () => {
     expect(inject).toEqual([
-      'slots', 'locale', 'remote', 'remote.schedule', 'conversation', 'uiConversation', 'uiWorkspace', 'sessions',
+      'slots', 'locale', 'remote', 'remote:schedule', 'conversation', 'uiConversation', 'uiWorkspace', 'sessions',
       'workspaces', 'sidebarRightTabs', 'sidebarRight', 'remoteAccess',
     ])
   })
@@ -352,7 +352,7 @@ describe('ui-schedule browser half', () => {
     const list = vi.fn().mockResolvedValue({ ok: true, value: [] })
     const ctx = await baseContext({ schedule: { catalog: list }, $on: () => () => {} })
     declareHeader(ctx)
-    const fiber = ctx.plugin({ inject: inject.filter(key => key !== 'remote.schedule'), apply })
+    const fiber = ctx.plugin({ inject: inject.filter(key => key !== 'remote:schedule'), apply })
     await fiber.await()
     const entry = ctx.slots.entries('conversation.session.header.utilities')[0]!
     const face = injectedFace(entry, 'original' as never) as CatalogInjected
@@ -440,6 +440,53 @@ describe('ui-schedule browser half', () => {
       await fiber.dispose()
       owner()
       await ctx.fiber.dispose()
+    }
+  })
+
+  it('starts each recommendation in a new conversation with its single-line request in every language', async () => {
+    const sidebar = sidebarStubs()
+    const ctx = await baseContext(undefined, sidebar)
+    const owner = ctx.slots.register({
+      name: 'root',
+      children: {
+        'sidebar.right.pane.tab': { kind: 'keyed', scope: 'session' },
+        'sidebar.right.pane.tab.title': { kind: 'keyed', scope: 'session' },
+        main: { kind: 'keyed', scope: 'root' },
+      },
+    } as never, Empty)
+    const startSession = vi.spyOn(ctx.uiWorkspace, 'startSession')
+    const fiber = ctx.plugin({ inject: [...inject], apply })
+    await fiber.await()
+    try {
+      const panel = injectedFace(ctx.slots.entries('main')[0]!, undefined as never) as TaskManagerInjected
+      for (const dictionary of Object.values(managerLocales)) {
+        const prompts = Object.entries(dictionary).filter(([key]) => key.startsWith('recommend.') && key.endsWith('.prompt'))
+        expect(prompts).toHaveLength(8)
+        for (const [, prompt] of prompts) {
+          expect(prompt).not.toContain('\n')
+          panel.onUseRecommendation(prompt)
+          expect(startSession).toHaveBeenLastCalledWith(undefined, { prompt, whenDraftExists: 'append' })
+        }
+      }
+      expect(startSession).toHaveBeenCalledTimes(64)
+    } finally {
+      await fiber.dispose()
+      owner()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('states each recommendation\'s shown run time in its request in every language', () => {
+    for (const dictionary of Object.values(managerLocales)) {
+      const schedules = Object.entries(dictionary).filter(([key]) => key.startsWith('recommend.') && key.endsWith('.schedule'))
+      expect(schedules).toHaveLength(8)
+      for (const [key, schedule] of schedules) {
+        const times = schedule.match(/\d{1,2}:\d{2}/g)
+        expect(times).toHaveLength(1)
+        // A digit boundary keeps 0:00 from matching inside 20:00.
+        expect(dictionary[key.replace(/schedule$/, 'prompt') as keyof typeof dictionary])
+          .toMatch(new RegExp(`(?<!\\d)${times![0]}(?!\\d)`))
+      }
     }
   })
 

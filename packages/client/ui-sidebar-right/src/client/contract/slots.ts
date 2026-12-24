@@ -1,38 +1,22 @@
 /**
- * The right Sidebar's extension seats and its copy namespace.
- *
- * Four seats, each with a different reason to exist:
- * - `sidebar.right.pane.tab` is how a tab type contributes a body. It is keyed by
- *   the type definition's `id`, so adding a type is a registration, never an
- *   edit here. The key domain stays the open string space because a tab type may
- *   ship from outside this repository.
- * - `sidebar.right.pane.tab.title` is the same dispatch for what the chip shows
- *   as the tab's title. Registering is optional: without an entry the chip shows
- *   the title the registry captured when the tab opened.
- * - `sidebar.right.tab.guide` lets a product replace the guide tab's contents
- *   without replacing the tab. It is a chain because the replacement decides for
- *   itself whether it applies, and the shipped guide is the owner's fallback.
- * - `sidebar.right.tab.menu.item` extends a tab's actions menu. The kit owns the
- *   actions that are gestures on the layout itself; this seat is for actions that
- *   mean something about the tab's content.
- *
- * TYPE HOME RATIONALE: this package declares these slots at runtime, and anything
- * registering into one already depends on it for the declaration. The types
- * therefore live with their declarer.
+ * Registers tab bodies and optional live titles by definition ID. Without a title contribution the
+ * captured title remains. Guide replacements can decline, and menu contributions supply content actions
+ * while the docking kit owns layout gestures.
+ * @see [Extension seats](../../../README.md#extension-seats)
  */
 import type { ShortcutCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
-import type {} from '@deepseek-ai/dsh-client-ui-slots'
+import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { RightbarOwnerProps } from '@deepseek-ai/dsh-client-ui-layout/client'
 // The locale plugin's own merge carries the shared `common` vocabulary that the
 // lookup chain consults after this namespace misses.
 import type {} from '@deepseek-ai/dsh-client-locale/client'
-import type { PaneId, TabId, TabRecord } from '@deepseek-ai/dsh-client-ui-dockkit'
-import type { SlotHookFactory } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PaneId, TabId, TabRecord } from '@deepseek-ai/dsh-client-ui-dockkit/client'
+import type { SlotHookFactory } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { TabHookContext } from '../tab-info.ts'
 import type { SidebarRightKey } from '../locales.ts'
 import type { SidebarRightNavigationParams, SidebarRightResourceParams, SidebarRightTabParamsFor } from './params.ts'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** Right-Sidebar chrome, docking-kit vocabulary, and guide copy. */
     sidebarRight: SidebarRightKey
@@ -155,7 +139,7 @@ export interface SidebarRightTabCommands {
 /** The actions one tab may take on itself; each acts on the session the tab is in. */
 export interface SidebarRightTabActions {
   /**
-   * Bind page operations until the body unmounts or the tab lifetime ends.
+   * The latest live binding supplies the page operations. Releasing it restores the preceding live binding until the tab ends.
    * @param commands - operations supported by this page; omitted operations are unavailable.
    * @returns disposer that cannot remove a newer body's registration.
    */

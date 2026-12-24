@@ -129,7 +129,7 @@ describe('WorkspaceBrowser.module.css list', () => {
     // own box, so the title's one shared margin below needs no per-view override.
     expect(rowDeclarations('.slot')?.get('width')).toBe('16px')
     expect(rowDeclarations('.slot')?.get('height')).toBe('20px')
-    expect(rowDeclarations('.sessionRow .title')?.get('margin')).toBe('0 6px 0 var(--dsh-sidebar-label-gap)')
+    expect(rowDeclarations('.sessionRow .title')?.get('margin')).toBe('0 12px 0 var(--dsh-sidebar-label-gap)')
     expect(rowDeclarations('.searchResultRow')?.get('min-height')).toBe('48px')
     expect(rowDeclarations('.searchResultTitle')?.get('margin')).toBe('0 var(--dsh-sidebar-label-gap)')
     expect(rowDeclarations('.sessionRow.selected')?.get('background-color'))
@@ -142,7 +142,7 @@ describe('WorkspaceBrowser.module.css list', () => {
       expect(rowDeclarations(selector)?.get('background-clip')).toBe('padding-box')
       expect(rowDeclarations(selector)?.get('border-inline')).toBe('var(--dsh-sidebar-paint-inset) solid transparent')
     }
-    expect(rowDeclarations('.rowActions')?.get('gap')).toBe('13px')
+    expect(rowDeclarations('.rowActions')?.get('gap')).toBe('12px')
     expect(rowDeclarations('.iconButton')?.get('width')).toBe('24px')
     expect(rowDeclarations('.time')?.get('margin-inline-end')).toBe('-1px')
     expect(declarations('.sectionLabel')?.get('left')).toBe('-1px')
@@ -178,25 +178,55 @@ describe('WorkspaceBrowser.module.css list', () => {
     expect(declarations('.searchExpanded')?.get('width')).toBe('100%')
     expect(declarations('.searchExpanded')?.get('margin-inline')).toBe('0')
     expect(declarations('.searchExpanded .searchButton')?.get('height')).toBe('32px')
-    expect(declarations('.sectionHeader:has(.searchExpanded) .sectionLabelHidden')?.get('margin-right')).toBe('0')
+    expect(declarations('.sectionHeader .wide.sectionLabelHidden')?.get('margin-right')).toBe('0')
     expect(declarations('.list')?.get('overflow')).toBe('visible')
     expect(declarations('.listArea')?.get('min-height')).toBe('0')
   })
 
   it('marquees a clipped session title on row hover', () => {
-    // The crawl itself is scripted in Rows.tsx frame by frame, so the title
-    // declares no scroll-behavior; the stylesheet keeps the hovered cell
-    // unclipped and fades whichever edges cut text mid-travel, on the title
-    // span itself so the status slot beside it keeps its full color.
+    // The shared MarqueeText animates the travel and fades the clipping
+    // edges; the row's stylesheet sizes the cell and keeps it unclipped on hover.
     expect(rowDeclarations('.sessionRow .title')?.get('flex')).toBe('1')
-    expect(rowDeclarations('.sessionRow .title')?.get('scroll-behavior')).toBeUndefined()
     expect(rowDeclarations('.sessionRow:hover .title')?.get('text-overflow')).toBe('clip')
-    expect(rowDeclarations('.sessionRow .title[data-scrolled]')?.get('mask-image'))
-      .toBe('linear-gradient(to right, transparent, #000 12px)')
-    expect(rowDeclarations('.sessionRow .title[data-clipped]')?.get('mask-image'))
-      .toBe('linear-gradient(to left, transparent, #000 12px)')
-    expect(rowDeclarations('.sessionRow .title[data-scrolled][data-clipped]')?.get('mask-image'))
-      .toBe('linear-gradient(to right, transparent, #000 12px, #000 calc(100% - 12px), transparent)')
+  })
+
+  it('sizes the registered header actions by their count and leaves the header\'s own cluster as it is', () => {
+    // The view-options and add buttons: two 28px buttons and their 4px gap.
+    expect(declarations('.headerActions')?.get('max-width')).toBe('60px')
+    expect(declarations('.headerActions')?.get('gap')).toBe('4px')
+    expect(declarations('.sectionHeader')?.get('gap')).toBe('4px')
+    // One 28px button for each registered action, 4px apart; the header's own gap separates them from the add button.
+    expect(declarations('.headerActionList')?.get('max-width')).toBe('calc(var(--workspace-header-action-count) * 32px - 4px)')
+    // The expanded search collapses both clusters, so its rule follows the one that sizes the list.
+    expect(declarations('.headerActionsHidden')?.get('max-width')).toBe('0')
+    expect(css.indexOf('.headerActionsHidden {')).toBeGreaterThan(css.indexOf('.headerActionList {'))
+  })
+
+  it('gives the action list a box, and the label\'s room to the actions, only while an entry renders content', () => {
+    const shown = '[data-slot-item]:not(:empty)'
+    // The list joins the header's row once an entry renders something; until then it takes no gap of the row.
+    expect(declarations('.headerActionList')?.get('display')).toBe('none')
+    expect(declarations(`.headerActionList:has(${shown})`)?.get('display')).toBe('flex')
+    expect(css.indexOf('.headerActionList {')).toBeGreaterThan(css.indexOf('.headerActions {'))
+    // Without a shown action the label keeps its width and the search seat is the one that gives way.
+    expect(declarations('.sectionLabel')?.get('flex')).toBe('none')
+    expect(declarations('.sectionLabel')?.get('text-overflow')).toBeUndefined()
+    expect(declarations('.searchSlot')?.get('min-width')).toBe('0')
+    // With one, the label gives way to an ellipsis and the search control keeps its 28px.
+    const label = declarations(`.sectionLabel:has(~ .headerActionList ${shown})`)
+    expect(label?.get('flex-shrink')).toBe('1')
+    expect(label?.get('text-overflow')).toBe('ellipsis')
+    expect(declarations(`.searchSlot:has(~ .headerActionList ${shown})`)?.get('min-width')).toBe('28px')
+  })
+
+  it('gives a button of the action list the form of the header\'s own buttons', () => {
+    const own = declarations('.iconButton')
+    expect(own?.get('width')).toBe('28px')
+    // The same rules name the header's buttons and any button of the list, so the two cannot differ.
+    expect(declarations('.headerActionList button')).toEqual(own)
+    expect(declarations('.headerActionList button:focus-visible')).toEqual(declarations('.iconButton:focus-visible'))
+    expect(declarations('.headerActionList button:focus-visible')?.get('outline-offset')).toBe('-2px')
+    expect(declarations('.headerActionList button:hover:not(:disabled)')?.get('background')).toBe('var(--dsw-alias-interactive-bg-hover)')
   })
 
   it('pins both rail controls to the shared left anchor during the column slide', () => {

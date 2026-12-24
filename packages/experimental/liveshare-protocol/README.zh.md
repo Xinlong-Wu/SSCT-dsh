@@ -49,13 +49,13 @@ Relay 兼容性依靠声明版本、能力和明确拒绝，不提供逐发布�
 <details>
 <summary>实现细节——点击展开</summary>
 
-`tunnel-protocol.ts` 只定义帧：`sendFrame` 接收任何带 `readyState` 与 `send` 的 socket，因此本包不需要 socket 依赖，owner gateway 与 Relay 各自传入自己的 `ws` 实例。`identity/` 持有 provider 契约、规范 ACL 身份键编解码，以及 loopback 用的 `mock` provider。两半都不导入 owner 代码，因此 Relay 可以依赖本包而不依赖 owner bundle。
+`tunnel-protocol.ts` 只定义帧：`sendFrame` 接收任何带 `readyState` 与 `send` 的 socket，因此本包不需要 socket 依赖，owner gateway 与 Relay 各自传入自己的 `ws` 实例。`identity/` 持有 provider 契约、规范 ACL 身份键编解码，以及 loopback 用的 `mock` provider。两半都不导入 owner 代码，因此 Relay 可以依赖本包而不依赖 owner bundle。查看页载体安装 `__DSH_FILE_UPLOAD__`，其 `fetch` 经 `liveshareViewer/uploadOpen` 打开一次输入框上传，通过 `liveshareViewer/uploadChunk` 按连续字节偏移发送有序 base64 分块，通过 `liveshareViewer/uploadComplete` 完成，并在取消时通过 `liveshareViewer/uploadAbort` 丢弃；Owner 的查看读取处理器自行应答这些调用，因为原始上传路由仅所有者可用。
 
 | 文件 | 职责 |
 |---|---|
 | [`src/index.ts`](src/index.ts) | 为只想一次导入的调用方复出两个面 |
 | [`src/tunnel-protocol.ts`](src/tunnel-protocol.ts) | owner/worker IPC 帧、gateway 帧及其编解码 |
-| [`src/viewer-carrier.ts`](src/viewer-carrier.ts) | 查看页载体脚本及其转发的 owner 页面路由；经根入口引入 |
+| [`src/viewer-carrier.ts`](src/viewer-carrier.ts) | 查看页载体脚本、它转发的 owner 页面路由，以及 `__DSH_FILE_UPLOAD__` 分块上传载体；经根入口引入 |
 | [`src/viewer-states.ts`](src/viewer-states.ts) | 查看页状态词汇及其应答，由根入口复出 |
 | [`src/identity/types.ts`](src/identity/types.ts) | 与 provider 无关的身份三元组与 `IdentityProvider` 契约 |
 | [`src/identity/keys.ts`](src/identity/keys.ts) | 规范 ACL 身份键编解码，以及 adapter 存入身份前的 tenant 规范化 |
@@ -78,7 +78,7 @@ Relay 兼容性依靠声明版本、能力和明确拒绝，不提供逐发布�
 ## 已知限制与延期工作
 
 - 网关请求必须在不透明请求体之外携带 Relay 已认证主体；没有该主体的帧被拒绝。
-- Owner Host 与 worker 同包发布。Supervisor 为每次逻辑添加生成品牌化 UUID `registrationToken`，移除时使其失效，进程重启只为仍保留的同一注册重播该身份。生命周期、请求及取消事件回传该 token 与分享 ID；逐请求 `TunnelRequestToken` 独立存在。IPC 编解码拒绝缺失身份，两种 token 都不进入 Relay URL 或线协议帧。同包 IPC 不协商版本；Relay 线协议帧保留数字 ID 与协议版本 1。兼容能力包含 `actor-credential` 与 `direct-connection`。actor 还可携带可选的 `displayName`（仅用于展示和归属，授权仍只使用身份三元组），以及可选的、owner 可验证的 `credential`（协议只校验类型；owner 在采信断言身份前自行验证，缺失时保持今天由 Relay 断言的语义）。分享 spec 可携带 `connection`；缺失读作 `{ mode: 'relay' }`，仍拥有数据面的 Relay 会拒绝 `direct` 注册。
+- Owner Host 与 worker 同包发布。Supervisor 为每次逻辑添加生成品牌化 UUID `registrationToken`，移除时使其失效，进程重启只为仍保留的同一注册重播该身份。生命周期、请求及取消事件回传该 token 与分享 ID；逐请求 `TunnelRequestToken` 独立存在。IPC 编解码拒绝缺失身份，两种 token 都不进入 Relay URL 或线协议帧。worker 的 `share-error` 带 `reconnectStopped: true` 时，表示已停止为该注册自动重连。同包 IPC 不协商版本；Relay 线协议帧保留数字 ID 与协议版本 1。兼容能力包含 `actor-credential` 与 `direct-connection`。actor 还可携带可选的 `displayName`（仅用于展示和归属，授权仍只使用身份三元组），以及可选的、owner 可验证的 `credential`（协议只校验类型；owner 在采信断言身份前自行验证，缺失时保持今天由 Relay 断言的语义）。分享 spec 可携带 `connection`；缺失读作 `{ mode: 'relay' }`，仍拥有数据面的 Relay 会拒绝 `direct` 注册。
 - 声明 `share-access-state` 的 owner 接收已提交、无 id 的 ACL、模式与到期时间快照，快照携带持久单调版本。worker 只转发当前 socket 的快照；Host 在 socket 丢失后清空授权，并在外部执行准入前刷新已认证的请求快照。快照不可用时默认拒绝，不借用持久化 ACL。
 - **历史发布版本支持尚未核实**——`tests/frames/v1` 记录具体帧和拒绝义务，但没有标识已发布的 Owner 版本。网关声明 `LIVESHARE_PROTOCOL_VERSION` 与已实现能力；Relay 拒绝已声明的版本不匹配，仅向已声明消费者发送可选生命周期帧。这些检查保留已录字段和明确拒绝，不提供逐发布版本翻译或无限支持窗口。
 

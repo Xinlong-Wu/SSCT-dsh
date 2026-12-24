@@ -2,11 +2,12 @@
  * The Remote side of one Session under test: default answers for every
  * `session/*` and `subagents/*` endpoint a `Session` or its manager calls, builders for
  * the two history-shaped answers, the `session/follow` opening snapshot and
- * the `session/page` page, both derived from event lists the way the Host
+ * the `session/events` page, both derived from event lists the way the Host
  * derives them from its log, and builders for the attachment references
  * the Host's log carries.
  */
-import { AttachmentId, type FileAttachmentRef, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import type { AttachmentId, FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment/types'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import { ok, type RemoteMock, type RemoteTable, type StreamScript, type UnaryRuleFn } from '@deepseek-ai/dsh-remote-mock'
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
 import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
@@ -21,7 +22,7 @@ export { followSnapshot } from './history.client.ts'
 
 /** Endpoints a Session opens and calls for its history. */
 export const FOLLOW = 'session/follow'
-export const PAGE = 'session/page'
+export const PAGE = 'session/events'
 
 /** A history answer as the Host returns it, possibly still pending. */
 export type HistoryAnswer = RemoteResult<SessionEventsPage> | Promise<RemoteResult<SessionEventsPage>>
@@ -96,7 +97,7 @@ export function followScript(
 }
 
 /**
- * `session/page` rule: the history answer cut at the request's `throughSeq`.
+ * `session/events` rule: the history answer cut at the request's `throughSeq`.
  * @param history - history answer or a function of the page request.
  * @returns the rule.
  */
@@ -120,7 +121,7 @@ function answer<Request>(history: HistorySource<Request>, request: Request): His
  * @returns the reference.
  */
 export function imageRef(id: string): ImageAttachmentRef {
-  return { attachmentId: AttachmentId(id), mediaType: 'image/png', bytes: 1, width: 2, height: 2 }
+  return { attachmentId: brandString<AttachmentId>(id), mediaType: 'image/png', bytes: 1, width: 2, height: 2 }
 }
 
 /**
@@ -130,7 +131,7 @@ export function imageRef(id: string): ImageAttachmentRef {
  * @returns the reference.
  */
 export function fileRef(id: string, name = 'notes.txt'): FileAttachmentRef {
-  return { attachmentId: AttachmentId(id), name, bytes: 3 }
+  return { attachmentId: brandString<AttachmentId>(id), name, bytes: 3 }
 }
 
 /** Default answers: every command accepted, empty history and subagent catalog, one attachment of one zero byte. */
@@ -139,12 +140,13 @@ export const sessionWorld: RemoteTable = {
     'session/prompt': ok({ accepted: true }),
     'session/cancel': ok({ accepted: true }),
     'session/updateQueue': ok({ accepted: true }),
+    'session/resumeQueue': ok({ accepted: true }),
     'session/rename': ok({ title: 'fk-renamed', seq: 0 }),
     'session/attachment': ok({
       attachment: { attachmentId: 'a', mediaType: 'image/png', bytes: 1, width: 1, height: 1 },
       data: 'AA==',
     }),
-    'session/page': pageRule(ok({ cursor: -1, records: [], hasMore: false })),
+    'session/events': pageRule(ok({ cursor: -1, records: [], hasMore: false })),
     'session/projections': ok({ kind: 'sequenced', asOfSeq: -1, values: { subagentCatalog: [] } }),
     'subagents/prompt': ok({ messageId: 'fake-message' }),
     'subagents/interruptByUser': ok({ accepted: true }),

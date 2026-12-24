@@ -13,7 +13,7 @@ import {
   type ClientRemote,
 } from '@deepseek-ai/dsh-api-gateway/client'
 import type {} from '@deepseek-ai/dsh-api-remote-access/remote'
-import type { HostObservable, RootStandardSourceContribution } from '@deepseek-ai/dsh-client-ui-slots'
+import type { HostObservable, RootStandardSourceContribution } from '@deepseek-ai/dsh-client-ui-slots/client'
 // Type-only: the SlotRegistry (`ctx.slots`) merge.
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { TypertRemoteContribution, TypertRemoteMap, TypertResourceKind } from '@deepseek-ai/dsh-typert-protocol'
@@ -73,7 +73,7 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface GlobalStandardProps {
     /** Whether the current Peer may call `action` on the global resource. */
     useRemoteAccess: (action: RemoteEndpoint) => boolean
@@ -128,7 +128,7 @@ export async function mountAccess(
     keyedHooks: { remoteAccess: action => state.global(action) },
   } satisfies RootStandardSourceContribution)
   const unmount = await ctx.remote.$mount(contribution)
-  const follow = ctx.inject(['remote.remoteAccess'], (remoteCtx) => {
+  const follow = ctx.inject(['remote:remoteAccess'], (remoteCtx) => {
     const control = createAccessStream(remoteCtx.remote, state, remoteCtx.logger)
     control.start()
     remoteCtx.effect(() => async () => { await control.dispose() }, 'remote-access.client.follow')
